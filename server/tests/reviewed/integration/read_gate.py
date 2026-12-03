@@ -69,7 +69,7 @@ with ExitStack() as stack:
     origin=stack.enter_context(app_listener(main.app))
     logging.setLogRecordFactory(original_factory)
     logging.basicConfig(level=logging.WARNING,force=True)
-    cfg=SidecarSettings(database_url='sqlite:///'+tmp+'/side.db',mem0_base_url=origin,mem0_api_key=key,default_project_id='fixture')
+    cfg=SidecarSettings(database_url='sqlite:///'+tmp+'/side.db',mem0_base_url=origin,mem0_api_key=key,default_project_id='other')
     dedicated=stack.enter_context(app_listener(create_app(cfg.model_copy(update={'reviewed_fixture_enabled':True,'reviewed_dedicated_ingress':True}))))
     import threading
     from http.server import ThreadingHTTPServer
@@ -87,6 +87,15 @@ with ExitStack() as stack:
         result=reply.json()['result']
         assert not result.get('isError') and json.loads(result['content'][0]['text'])['state']=='committed'
     print('PASS two bridge MCP submissions committed through Sidecar and Core')
+    from concurrent.futures import ThreadPoolExecutor
+    def retry_submit(_):
+        response=httpx.post(origin+'/reviewed/submit',headers={'X-API-Key':token},json={'ref':refs[0]},trust_env=False)
+        response.raise_for_status()
+        return response.json()['outcome']
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        assert list(workers.map(retry_submit, range(8)))==['created']*8
+    assert operator.execute('select count(*) from receipt').fetchone()==(2,)
+    print('PASS eight concurrent retries returned existing outcome; two total receipts')
     shared_app=create_app(cfg)
     shared=stack.enter_context(app_listener(shared_app))
     for field in ('consolidation_enabled','direct_write_sync_enabled'):
@@ -96,6 +105,8 @@ with ExitStack() as stack:
             assert "Shared index workers" in str(exc)
         else:
             raise AssertionError("Incompatible worker topology accepted")
+    cfg=cfg.model_copy(update={'default_project_id':'fixture'})
+    dedicated=stack.enter_context(app_listener(create_app(cfg.model_copy(update={'reviewed_fixture_enabled':True,'reviewed_dedicated_ingress':True}))))
     def search(url,body):
         result=httpx.post(url+'/search',headers={'X-API-Key':key},json=body,trust_env=False)
         assert result.status_code==200,(result.status_code,result.text[:120])

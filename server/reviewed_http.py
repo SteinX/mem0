@@ -30,7 +30,7 @@ class ReviewedSearch(BaseModel):
 
 def router(connect,registry,embed):
     routes=APIRouter()
-    def resolve(c,request,ref):
+    def resolve(c,request,ref, *, submitting=False):
         import hashlib,json,re
         keys=request.headers.getlist("x-api-key")
         if len(keys)!=1 or not re.fullmatch(r"rvw1_[A-Za-z0-9_-]{43}",keys[0]) or request.headers.get("authorization"):
@@ -40,7 +40,8 @@ def router(connect,registry,embed):
                        (digest(keys[0]),digest(ref),"fixture-core","disposable")).fetchone()
         if not item:raise HTTPException(404)
         scope,rid,version,project,app=item
-        if not c.execute("select 1 from binding where id=%s and scope=%s and not invalidated for share",(rid,scope)).fetchone():
+        lock = "FOR UPDATE" if submitting else "FOR SHARE"
+        if not c.execute("select 1 from binding where id=%s and scope=%s and not invalidated " + lock,(rid,scope)).fetchone():
             raise HTTPException(404)
         data={"project_id":project,"app_id":app,"operation":"memory.add","logical_key":marker(scope,rid,version)}
         expected=hashlib.sha256(json.dumps(data,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
@@ -49,7 +50,7 @@ def router(connect,registry,embed):
     @routes.post("/reviewed/submit")
     def submit(body:Reference,request:Request):
         with connect() as c, c.transaction():
-            scope,rid,version,project,app,mark=resolve(c,request,body.ref)
+            scope,rid,version,project,app,mark=resolve(c,request,body.ref,submitting=True)
             outcome=execute(c,scope,rid,version,project,app)
         return {"outcome":outcome}
     @routes.post("/reviewed/receipt")
