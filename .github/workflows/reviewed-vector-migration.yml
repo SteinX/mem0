@@ -64,13 +64,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: SteinX/mem0-platform-sidecar
-          ref: ${{ inputs.sidecar_sha || '0d04eb7f28daa4b694ab8a436f1e2d0fe5a67553' }}
+          ref: ${{ inputs.sidecar_sha || '20a79432799a42dd1a128f5a9a970b4aac4fc97d' }}
           path: .companions/mem0-platform-sidecar
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: SteinX/mem0-oss-mcp
-          ref: ${{ inputs.bridge_sha || '47ae61622c06d7cefaf670a539908436bfcbe13e' }}
+          ref: ${{ inputs.bridge_sha || 'd42db615dcd84f4661f9b9aef1d4ce7e725d554d' }}
           path: .companions/mem0-oss-mcp
           persist-credentials: false
       - name: Exercise authenticated dedicated ingress
