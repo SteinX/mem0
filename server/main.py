@@ -180,6 +180,8 @@ app.include_router(auth_router.router)
 app.include_router(api_keys_router.router)
 app.include_router(entities_router.router)
 app.include_router(requests_router.router)
+from reviewed_http import configure as configure_reviewed
+configure_reviewed(app, get_memory_instance)
 
 
 class Message(BaseModel):
@@ -276,6 +278,8 @@ def _should_log_request(request: Request) -> bool:
     if request.method == "OPTIONS":
         return False
     path = request.url.path
+    if os.environ.get("MEM0_REVIEWED_MODE") == "pooled" and path.startswith("/reviewed/"):
+        return False
     if path in SKIPPED_REQUEST_LOG_PATHS:
         return False
     return not path.startswith(SKIPPED_REQUEST_LOG_PREFIXES)
