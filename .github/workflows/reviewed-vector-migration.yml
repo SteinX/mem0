@@ -1,13 +1,17 @@
 name: Reviewed vector migration
 on:
+  push:
+    branches: [reviewed/dedicated-reference-storage]
   workflow_dispatch:
     inputs:
       sidecar_sha:
         description: Reviewed Sidecar commit SHA
         required: true
+        type: string
       bridge_sha:
         description: Reviewed bridge commit SHA
         required: true
+        type: string
   pull_request:
     paths:
       - 'server/main.py'
