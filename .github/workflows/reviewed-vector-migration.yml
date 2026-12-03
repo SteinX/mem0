@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: SteinX/mem0-platform-sidecar
-          ref: ${{ inputs.sidecar_sha || '676745412833b186f3609837e53b1993416deb4a' }}
+          ref: ${{ inputs.sidecar_sha || '0d04eb7f28daa4b694ab8a436f1e2d0fe5a67553' }}
           path: .companions/mem0-platform-sidecar
           persist-credentials: false
       - uses: actions/checkout@v4
