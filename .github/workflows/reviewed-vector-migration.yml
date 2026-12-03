@@ -65,21 +65,18 @@ jobs:
           BRIDGE: ${{ inputs.bridge_sha }}
         run: '[[ "$SIDECAR" =~ ^[0-9a-f]{40}$ && "$BRIDGE" =~ ^[0-9a-f]{40}$ ]]'
       - uses: actions/checkout@v4
-        if: github.event_name == 'workflow_dispatch'
         with:
           repository: SteinX/mem0-platform-sidecar
-          ref: ${{ inputs.sidecar_sha }}
+          ref: ${{ inputs.sidecar_sha || '52fcb6bf574910e8238dea48ac6b3fae3144af0f' }}
           path: .companions/mem0-platform-sidecar
           persist-credentials: false
       - uses: actions/checkout@v4
-        if: github.event_name == 'workflow_dispatch'
         with:
           repository: SteinX/mem0-oss-mcp
-          ref: ${{ inputs.bridge_sha }}
+          ref: ${{ inputs.bridge_sha || '47ae61622c06d7cefaf670a539908436bfcbe13e' }}
           path: .companions/mem0-oss-mcp
           persist-credentials: false
       - name: Exercise authenticated dedicated ingress
-        if: github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           export REVIEWED_SOURCE_ROOT="$RUNNER_TEMP/sources"
