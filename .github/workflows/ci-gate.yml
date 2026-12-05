@@ -33,6 +33,7 @@ jobs:
     name: Detect changed packages
     runs-on: ubuntu-latest
     outputs:
+      reviewed_storage: ${{ steps.filter.outputs.reviewed_storage }}
       python_sdk: ${{ steps.filter.outputs.python_sdk }}
       ts_sdk: ${{ steps.filter.outputs.ts_sdk }}
       cli_python: ${{ steps.filter.outputs.cli_python }}
@@ -58,6 +59,14 @@ jobs:
           # paths, plus the package workflow file itself and this gate file
           # (changing either must re-exercise the pipeline).
           filters: |
+            reviewed_storage:
+              - 'server/main.py'
+              - 'server/reviewed*.py'
+              - 'server/reader_topology.py'
+              - 'server/migrations/reviewed/**'
+              - 'server/tests/reviewed/**'
+              - '.github/workflows/reviewed-vector-migration.yml'
+              - '.github/workflows/ci-gate.yml'
             python_sdk:
               - 'mem0/**'
               - 'tests/**'
@@ -283,6 +292,11 @@ jobs:
             echo "::endgroup::"
           done
 
+  reviewed-storage:
+    needs: changes
+    if: needs.changes.outputs.reviewed_storage == 'true'
+    uses: ./.github/workflows/reviewed-vector-migration.yml
+
   gate:
     name: CI Gate
     needs:
@@ -304,6 +318,7 @@ jobs:
       - docs-llms-txt
       - github-scripts
       - server-deployment
+      - reviewed-storage
     if: always()
     runs-on: ubuntu-latest
     steps:
