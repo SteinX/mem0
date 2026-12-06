@@ -12,8 +12,10 @@ Rollback disables reviewed access before reverting application releases. Retain 
 
 ## Dedicated integration topology
 
-The migration ledger covers vector_001 through vector_007 in order. Provision the separate reviewed_collection_service login before applying the migrations. A populated legacy reviewed inventory blocks the collection switch. Reconcile it separately. Existing ordinary rows stay in public.memories. Keep the reviewed schemas and receipts on rollback.
+The migration ledger covers vector_001 through vector_008 in order. Provision the separate reviewed_collection_service login before applying the migrations. A populated legacy reviewed inventory blocks the collection switch. Reconcile it separately. Existing ordinary rows stay in public.memories. Keep the reviewed schemas and receipts on rollback.
 
 The default mode is off. In the isolated pooled profile configure MEM0_REVIEWED_PG_SERVICE as a libpq service for the dedicated login and vector database. Provide POSTGRES_DB, MEM0_REVIEWED_CLUSTER_ID, MEM0_REVIEWED_ENROLLMENT, MEM0_ORDINARY_CORE_LOGIN, MEM0_SHARED_SIDECAR_LOGIN and MEM0_INDEX_LOGIN from verified deployment inventory. The service registration and credentials are operator-owned. Ordinary and reviewed scopes must have separate roles. Reader registrations are operator-controlled and limited to the disposable backend/environment namespace supported in this candidate.
 
 Use the cross-repository workflow dispatch with immutable companion commits after they are available to the repository's normal read-only checkout. A checkout failure blocks integrated CI. Apply the Core schema and code first, then the dedicated Sidecar, then opt in at the loopback bridge. Upgrading any repository alone leaves the feature disabled. Disable the bridge and dedicated ingress before application rollback.
+
+Migration 008 labels the reviewed growth trigger rejection. Apply the migration before enabling the typed HTTP response. During mixed-version operation an unlabeled rejection or an older Core still produces the previous generic error. Rolling back the application retains the migration, receipts and usage.
