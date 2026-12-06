@@ -165,12 +165,23 @@ with ExitStack() as stack:
             return observer.execute("select n_tup_ins,n_tup_upd from pg_stat_all_tables "
                                     "where relid='reviewed_vectors.memories'::regclass").fetchone()
 
+    # Run the previous seven migrations until a real version 1 is committed.
+    import subprocess
+    assert post("submit", 1).json() == {"outcome": "created"}
+    assert post("submit", 2).status_code == 500
+    assert post("receipt", 2).json()["state"] == "unknown"
+    migration = base / "mem0/server/migrations/reviewed/apply.py"
+    for expected in ("applied", "verified"):
+        assert subprocess.check_output([sys.executable, migration], text=True).strip() == expected
+    assert post("receipt", 1).json()["state"] == "committed"
+    print("PASS legacy rejection 500, live 007 to 008, migration replay, retained receipt")
     activity = [sample_activity()]
     with patch.object(reviewed_http, "execute", observed_execute):
         for version in (1, 2, 1):
             response = post("submit", version)
             if version == 2:
-                assert response.status_code == 500
+                assert response.status_code == 409
+                assert response.json() == {"detail": {"code": "growth_budget_exceeded", "retryable": False}}
                 assert errors == [("23514", "growth budget")]
                 missing = post("receipt", 2)
                 missing.raise_for_status()
@@ -190,3 +201,12 @@ with ExitStack() as stack:
                                     (marker(scope,rid,1), marker(scope,rid,2))).fetchall() == [(marker(scope,rid,1), "created")]
             activity.append(sample_activity())
     print("Budget probe: 3 submits, 1 committed receipt; PostgreSQL table activity (ins,upd):", activity)
+
+    # An unrelated 23514 must remain a server error.
+    operator.execute("alter table reviewed_vectors.memories add constraint synthetic_other_check "
+                     "check (payload->>'data' <> '蓝紫') not valid")
+    try:
+        assert post("submit", 2).status_code == 500
+    finally:
+        operator.execute("alter table reviewed_vectors.memories drop constraint synthetic_other_check")
+    assert post("receipt", 2).json()["state"] == "unknown"

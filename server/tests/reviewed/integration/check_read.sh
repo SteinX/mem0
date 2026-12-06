@@ -24,8 +24,19 @@ GRANT SELECT ON public.memories TO core_ordinary,sidecar_shared,background_index
 SQL
 cluster=$(sql -c 'select system_identifier from pg_control_system()')
 export POSTGRES_DB=postgres APP_DB_NAME=authfixture MEM0_REVIEWED_CLUSTER_ID="$cluster"
-test "$("$2" "$migration/apply.py")" = applied
-test "$("$2" "$migration/apply.py")" = verified
+# Establish the actual 007 ledger. The HTTP fixture upgrades it with a committed record.
+"$2" - "$migration" <<'PYTHON'
+import os
+import sys
+import psycopg
+sys.path.insert(0, sys.argv[1])
+import apply as migrations
+last = migrations.FILES.index("vector_007.sql")
+migrations.FILES = migrations.FILES[:last + 1]
+with psycopg.connect() as connection:
+    assert migrations.apply(connection, vector_db=os.environ["POSTGRES_DB"],
+                            app_db=os.environ["APP_DB_NAME"], cluster=os.environ["MEM0_REVIEWED_CLUSTER_ID"]) == "applied"
+PYTHON
 "$bin/createdb" authfixture
 export HOME="$dir" MEM0_TELEMETRY=False
 "$2" "$here/read_gate.py"

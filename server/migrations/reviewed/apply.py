@@ -7,7 +7,7 @@ import psycopg
 
 ROOT = Path(__file__).resolve().parent
 FILES = ("vector_001.sql", "vector_002.sql", "vector_003.sql", "vector_004.sql",
-         "vector_005.sql", "vector_006.sql", "vector_007.sql")
+         "vector_005.sql", "vector_006.sql", "vector_007.sql", "vector_008.sql")
 
 
 def apply(connection, *, vector_db, app_db, cluster):

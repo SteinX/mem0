@@ -2,6 +2,7 @@
 from fastapi import APIRouter,Depends,HTTPException,Request
 from auth import require_auth
 from reviewed_tx import execute,marker,scope_payload
+from psycopg.errors import CheckViolation
 from psycopg.types.json import Jsonb
 
 from pydantic import BaseModel, Field, ConfigDict
@@ -49,9 +50,14 @@ def router(connect,registry,embed):
         return (*item,ref)
     @routes.post("/reviewed/submit")
     def submit(body:Reference,request:Request):
-        with connect() as c, c.transaction():
-            scope,rid,version,project,app,mark=resolve(c,request,body.ref,submitting=True)
-            outcome=execute(c,scope,rid,version,project,app)
+        try:
+            with connect() as c, c.transaction():
+                scope,rid,version,project,app,mark=resolve(c,request,body.ref,submitting=True)
+                outcome=execute(c,scope,rid,version,project,app)
+        except CheckViolation as exc:
+            if (exc.diag.schema_name, exc.diag.constraint_name) != ("reviewed_store", "reviewed_growth_budget"):
+                raise
+            raise HTTPException(409, {"code": "growth_budget_exceeded", "retryable": False}) from None
         return {"outcome":outcome}
     @routes.post("/reviewed/receipt")
     def confirm(body:Reference,request:Request):
