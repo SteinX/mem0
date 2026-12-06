@@ -124,3 +124,69 @@ with ExitStack() as stack:
         assert not MemoryIndexRepository(session).list_memories_by_ids(project_id='fixture',app_id='fixture',
             mem0_memory_ids=expected,include_deleted=True,include_shadowed=True)
     print('PASS dedicated direct-sync and consolidation configurations rejected 2/2; shared consolidation source lookup 0/2 including shadow/deleted')
+
+    # Isolate byte accounting from the original search/retry fixture.
+    from unittest.mock import patch
+    import reviewed_http
+
+    scope = "budget-probe"
+    binding = ("fixture-core", "disposable", "fixture", scope, "fixture")
+    probe_token = issue(operator, binding, 180)
+    rid = uuid.uuid4()
+    operator.execute("insert into usage(scope,kind,source,byte_cap) values(%s,'knowledge','review',4)", (scope,))
+    operator.execute("insert into binding(id,scope,kind,source,invalidated) values(%s,%s,'knowledge','review',false)", (rid, scope))
+    refs = {}
+    for version, body in [(1, "蓝"), (2, "蓝紫")]:
+        logical_key = marker(scope, rid, version)
+        ref = _operation_marker(project_id="fixture", app_id="fixture", operation="memory.add", idempotency_key=logical_key)
+        refs[version] = ref
+        operator.execute("insert into reviewed values(%s,%s,%s,'[1,0,0]')", (rid, version, body))
+        operator.execute("insert into reviewed_approval values(%s,%s,%s,%s,%s,%s,%s,%s,%s,false)",
+                         (digest(probe_token), *binding, digest(ref), rid, version))
+
+    def post(action, version):
+        return httpx.post(origin + "/reviewed/" + action, headers={"X-API-Key": probe_token},
+                          json={"ref": refs[version]}, trust_env=False)
+
+    errors = []
+    execute_reviewed = reviewed_http.execute
+
+    def observed_execute(connection, *args):
+        # This is the real writer. Request a stats flush at its next idle boundary.
+        connection.execute("select pg_stat_force_next_flush()")
+        try:
+            return execute_reviewed(connection, *args)
+        except psycopg.errors.CheckViolation as exc:
+            errors.append((exc.sqlstate, exc.diag.message_primary))
+            raise
+
+    def sample_activity():
+        with psycopg.connect() as observer:
+            return observer.execute("select n_tup_ins,n_tup_upd from pg_stat_all_tables "
+                                    "where relid='reviewed_vectors.memories'::regclass").fetchone()
+
+    activity = [sample_activity()]
+    with patch.object(reviewed_http, "execute", observed_execute):
+        for version in (1, 2, 1):
+            response = post("submit", version)
+            if version == 2:
+                assert response.status_code == 500
+                assert errors == [("23514", "growth budget")]
+                missing = post("receipt", 2)
+                missing.raise_for_status()
+                assert missing.json() == {"state": "unknown", "project": "fixture", "app": "fixture"}
+            else:
+                response.raise_for_status()
+                assert response.json() == {"outcome": "created"}
+
+            current = post("receipt", 1)
+            current.raise_for_status()
+            proof = current.json()
+            assert proof["state"] == "committed"
+            assert (proof["record"]["id"], proof["record"]["memory"]) == (str(rid), "蓝")
+            assert operator.execute("select n,b,adds,edits,repeats from usage where scope=%s", (scope,)).fetchone() == (1, 3, 1, 0, 0)
+            assert operator.execute("select ver from binding where id=%s", (rid,)).fetchone() == (1,)
+            assert operator.execute("select token,outcome from receipt where token in (%s,%s)",
+                                    (marker(scope,rid,1), marker(scope,rid,2))).fetchall() == [(marker(scope,rid,1), "created")]
+            activity.append(sample_activity())
+    print("Budget probe: 3 submits, 1 committed receipt; PostgreSQL table activity (ins,upd):", activity)
