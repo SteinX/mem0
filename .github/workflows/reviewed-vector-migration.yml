@@ -1,0 +1,86 @@
+name: Reviewed vector migration
+on:
+  push:
+    branches: [reviewed/dedicated-reference-storage]
+  workflow_dispatch:
+    inputs:
+      sidecar_sha:
+        description: Reviewed Sidecar commit SHA
+        required: true
+        type: string
+      bridge_sha:
+        description: Reviewed bridge commit SHA
+        required: true
+        type: string
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  pg17:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build isolated PostgreSQL and vector extension
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://ftp.postgresql.org/pub/source/v17.6/postgresql-17.6.tar.bz2
+          echo 'e0630a3600aea27511715563259ec2111cd5f4353a4b040e0be827f94cd7a8b0  postgresql-17.6.tar.bz2' | sha256sum -c -
+          tar -xjf postgresql-17.6.tar.bz2
+          cd postgresql-17.6
+          ./configure --without-icu --without-readline --prefix="$RUNNER_TEMP/pg"
+          make -s -j4 && make -s install
+          cd "$RUNNER_TEMP"
+          git clone --quiet --depth 1 --branch v0.8.6 https://github.com/pgvector/pgvector
+          cd pgvector
+          test "$(git rev-parse HEAD)" = 8ee86c96f0fd72390f890aa8a336fda6d3ab4c6c
+          make -s PG_CONFIG="$RUNNER_TEMP/pg/bin/pg_config"
+          make -s install PG_CONFIG="$RUNNER_TEMP/pg/bin/pg_config"
+      - name: Verify migration and role boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PGHOST="$RUNNER_TEMP/socket" PATH="$RUNNER_TEMP/pg/bin:$PATH"
+          mkdir -m 700 "$PGHOST"
+          python -m pip install 'psycopg[binary]==3.2.9' 'pytest==8.4.1'
+          initdb -D "$RUNNER_TEMP/database" -A trust
+          pg_ctl -D "$RUNNER_TEMP/database" -o "-k $PGHOST -c listen_addresses=''" -l "$RUNNER_TEMP/database.log" -w start
+          trap 'pg_ctl -D "$RUNNER_TEMP/database" -m fast -w stop' EXIT
+          createdb reviewed_vector_ci
+          createdb reviewed_app_ci
+          REVIEWED_DISPOSABLE_TEST=1 python -m pytest --noconftest -q server/tests/reviewed/test_migration_pg17.py
+
+      - name: Require immutable companion revisions
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SIDECAR: ${{ inputs.sidecar_sha }}
+          BRIDGE: ${{ inputs.bridge_sha }}
+        run: '[[ "$SIDECAR" =~ ^[0-9a-f]{40}$ && "$BRIDGE" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          repository: SteinX/mem0-platform-sidecar
+          ref: ${{ inputs.sidecar_sha || '20a79432799a42dd1a128f5a9a970b4aac4fc97d' }}
+          path: .companions/mem0-platform-sidecar
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SteinX/mem0-oss-mcp
+          ref: ${{ inputs.bridge_sha || 'd42db615dcd84f4661f9b9aef1d4ce7e725d554d' }}
+          path: .companions/mem0-oss-mcp
+          persist-credentials: false
+      - name: Exercise authenticated dedicated ingress
+        run: |
+          set -euo pipefail
+          export REVIEWED_SOURCE_ROOT="$RUNNER_TEMP/sources"
+          mkdir "$REVIEWED_SOURCE_ROOT"
+          ln -s "$GITHUB_WORKSPACE" "$REVIEWED_SOURCE_ROOT/mem0"
+          for repo in mem0-platform-sidecar mem0-oss-mcp; do
+            ln -s "$GITHUB_WORKSPACE/.companions/$repo" "$REVIEWED_SOURCE_ROOT/$repo"
+          done
+          python -m pip install -r server/requirements.txt .companions/mem0-platform-sidecar
+          sh server/tests/reviewed/integration/check_read.sh "$RUNNER_TEMP/pg/bin" "$(command -v python)"
