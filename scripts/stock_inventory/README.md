@@ -1,0 +1,7 @@
+# Offline stock inventory
+
+Run on a disposable, isolated copy only. The operator supplies a Unix socket to a database named `stock_fixture` with a `stock_reader` login granted only SELECT on the ordinary PGVector collection `public.memories`. These names and socket transport are guardrails; the operator must independently establish that this is an offline copy. No application startup, migration, background task or production connection is involved.
+
+With psycopg 3 installed, run `python scripts/stock_inventory/report.py --socket /path/to/private/socket`. Output contains bounded source-row counts and classification only. The cursor stays in memory. Each invocation uses one snapshot. A cap or time limit produces a partial report. The time budget covers database work after connection; cancellation, connection and cleanup have their own overhead.
+
+PGVector stores UUID id, vector and JSONB payload. Core latest-only search tests the truthiness of payload.superseded_by. It does not guarantee a UUID reference, a lifecycle state, an authenticated owner, or a project_id. The report resolves canonical lowercase UUID strings against the same ordinary collection, including across page boundaries. Missing, malformed or self references stay on hold. A resolved target remains unverified even if metadata matches. No category is authorization to disclose, archive or delete. This inventory does not cover custom collections, Sidecar ACL state or reviewed storage.

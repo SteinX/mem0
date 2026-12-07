@@ -60,6 +60,7 @@ jobs:
           # (changing either must re-exercise the pipeline).
           filters: |
             reviewed_storage:
+              - 'scripts/stock_inventory/**'
               - 'server/main.py'
               - 'server/reviewed*.py'
               - 'server/reader_topology.py'

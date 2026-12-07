@@ -51,6 +51,8 @@ jobs:
           initdb -D "$RUNNER_TEMP/database" -A trust
           pg_ctl -D "$RUNNER_TEMP/database" -o "-k $PGHOST -c listen_addresses=''" -l "$RUNNER_TEMP/database.log" -w start
           trap 'pg_ctl -D "$RUNNER_TEMP/database" -m fast -w stop' EXIT
+          createdb stock_fixture
+          REVIEWED_DISPOSABLE_TEST=1 python -m pytest --noconftest -q server/tests/reviewed/test_stock_inventory_pg17.py
           createdb reviewed_vector_ci
           createdb reviewed_app_ci
           REVIEWED_DISPOSABLE_TEST=1 python -m pytest --noconftest -q server/tests/reviewed/test_migration_pg17.py
