@@ -4,12 +4,14 @@ import gc
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 import uuid
 import warnings
 from copy import deepcopy
 from datetime import date, datetime, timezone
+from difflib import SequenceMatcher
 from typing import Any, Dict, Optional
 
 from pydantic import ValidationError
@@ -494,6 +496,7 @@ def _precompute_extraction_metadata(
     """Filter valid extracted items and validate/compute policy classification before reconciliation."""
     valid_extracted: list[Dict[str, Any]] = []
     classified_by_text: Dict[str, Dict[str, Any]] = {}
+    classified_by_category: Dict[str, Dict[str, Any]] = {}
     attributed_by_text: Dict[str, str] = {}
     now = datetime.now(timezone.utc) if extraction_policy is not None else None
 
@@ -509,19 +512,36 @@ def _precompute_extraction_metadata(
         normalized_item = dict(item)
         normalized_item["text"] = text
         valid_extracted.append(normalized_item)
-        if extraction_policy is not None and text not in classified_by_text:
-            classified_by_text[text] = extraction_policy.classified_metadata(
+        if extraction_policy is not None:
+            classified_meta = extraction_policy.classified_metadata(
                 deepcopy(base_metadata),
                 item.get("category"),
                 expiration_explicit=expiration_explicit,
                 now=now,
             )
+            if text not in classified_by_text:
+                classified_by_text[text] = classified_meta
+            category = item.get("category")
+            if isinstance(category, str) and category not in classified_by_category:
+                classified_by_category[category] = classified_meta
         attributed_to = item.get("attributed_to")
         if isinstance(attributed_to, str) and attributed_to and text not in attributed_by_text:
             attributed_by_text[text] = attributed_to
 
-    default_classified_meta = next(iter(classified_by_text.values()), None)
-    return valid_extracted, classified_by_text, attributed_by_text, default_classified_meta
+    classification_signatures = {
+        (tuple(meta.get("categories") or ()), meta.get("expiration_date"))
+        for meta in classified_by_text.values()
+    }
+    uniform_classified_meta = (
+        next(iter(classified_by_text.values())) if len(classification_signatures) == 1 else None
+    )
+    return (
+        valid_extracted,
+        classified_by_text,
+        classified_by_category,
+        attributed_by_text,
+        uniform_classified_meta,
+    )
 
 
 def _collect_reconciliation_candidates(
@@ -562,23 +582,174 @@ def _collect_reconciliation_candidates(
     return reconciliation_existing, uuid_mapping, existing_by_id, existing_text_by_id
 
 
+def _cosine_similarity(vec_a: Any, vec_b: Any) -> Optional[float]:
+    try:
+        if len(vec_a) != len(vec_b) or len(vec_a) == 0:
+            return None
+        dot = sum(float(a) * float(b) for a, b in zip(vec_a, vec_b))
+        norm_a = math.sqrt(sum(float(a) * float(a) for a in vec_a))
+        norm_b = math.sqrt(sum(float(b) * float(b) for b in vec_b))
+        if norm_a == 0.0 or norm_b == 0.0:
+            return None
+        return dot / (norm_a * norm_b)
+    except (TypeError, ValueError):
+        return None
+
+
+def _match_source_fact_text(
+    action_text: str,
+    valid_extracted: list[Dict[str, Any]],
+    embed_map: Dict[str, Any],
+) -> Optional[str]:
+    """Find the closest source extracted fact for a rephrased Stage-2 action."""
+    if not valid_extracted:
+        return None
+    if len(valid_extracted) == 1:
+        return valid_extracted[0]["text"]
+
+    action_lower = action_text.lower()
+    action_tokens = set(action_lower.split())
+    action_vec = embed_map.get(action_text)
+
+    candidate_vecs = [embed_map.get(item["text"]) for item in valid_extracted]
+    distinct_vecs = set()
+    for vec in candidate_vecs:
+        try:
+            distinct_vecs.add(tuple(round(float(x), 6) for x in vec))
+        except (TypeError, ValueError):
+            continue
+    use_embeddings = action_vec is not None and len(distinct_vecs) > 1
+
+    best_text: Optional[str] = None
+    best_score = -1.0
+    for item in valid_extracted:
+        candidate_text = item["text"]
+        cand_lower = candidate_text.lower()
+        cand_tokens = set(cand_lower.split())
+        seq_ratio = SequenceMatcher(None, action_lower, cand_lower).ratio()
+        union = action_tokens | cand_tokens
+        jaccard = (len(action_tokens & cand_tokens) / len(union)) if union else 0.0
+        score = 0.6 * seq_ratio + 0.4 * jaccard
+        if use_embeddings:
+            sim = _cosine_similarity(action_vec, embed_map.get(candidate_text))
+            if sim is not None:
+                score += sim
+        if score > best_score:
+            best_score = score
+            best_text = candidate_text
+    return best_text
+
+
+def _build_reconciliation_prompt(
+    reconciliation_existing: list[Dict[str, str]],
+    valid_extracted: list[Dict[str, Any]],
+    update_memory_prompt: str,
+    extraction_policy: Optional[ExtractionPolicy],
+) -> str:
+    """Build Stage-2 reconciliation prompt, preserving per-fact policy categories when multiple exist."""
+    if extraction_policy is not None:
+        categories = {item.get("category") for item in valid_extracted if item.get("category") is not None}
+        if len(categories) > 1:
+            facts_payload = json.dumps(
+                [{"text": item["text"], "category": item.get("category")} for item in valid_extracted],
+                ensure_ascii=False,
+            )
+            prompt = get_update_memory_messages(reconciliation_existing, facts_payload, update_memory_prompt)
+            return (
+                prompt
+                + '\nEach new fact above includes its validated "category". '
+                'For every "ADD" or "UPDATE" object in "memory", include its matching "category" field.'
+            )
+    return get_update_memory_messages(
+        reconciliation_existing,
+        [item["text"] for item in valid_extracted],
+        update_memory_prompt,
+    )
+
+
+def _validate_reconciled_action_categories(
+    actions: list[Any],
+    base_metadata: Dict[str, Any],
+    extraction_policy: Optional[ExtractionPolicy],
+    expiration_explicit: bool,
+) -> Dict[str, Dict[str, Any]]:
+    """Validate any explicit `category` fields emitted by Stage-2 before mutating storage."""
+    validated: Dict[str, Dict[str, Any]] = {}
+    if extraction_policy is None:
+        return validated
+    now = datetime.now(timezone.utc)
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        event = str(action.get("event", "")).upper()
+        if event not in {"ADD", "UPDATE"}:
+            continue
+        if "category" not in action or action.get("category") is None:
+            continue
+        category = action.get("category")
+        if isinstance(category, str) and category in validated:
+            continue
+        meta = extraction_policy.classified_metadata(
+            deepcopy(base_metadata),
+            category,
+            expiration_explicit=expiration_explicit,
+            now=now,
+        )
+        if isinstance(category, str):
+            validated[category] = meta
+    return validated
+
+
 def _resolve_reconciled_action_metadata(
+    action: Dict[str, Any],
     action_text: str,
     base_metadata: Dict[str, Any],
+    valid_extracted: list[Dict[str, Any]],
+    embed_map: Dict[str, Any],
     classified_by_text: Dict[str, Dict[str, Any]],
+    classified_by_category: Dict[str, Dict[str, Any]],
+    action_classified_by_category: Dict[str, Dict[str, Any]],
     attributed_by_text: Dict[str, str],
-    default_classified_meta: Optional[Dict[str, Any]],
+    uniform_classified_meta: Optional[Dict[str, Any]],
+    *,
+    is_update: bool,
+    extraction_policy: Optional[ExtractionPolicy],
+    expiration_explicit: bool,
 ) -> tuple[Dict[str, Any], Optional[str]]:
     """Resolve metadata and attribution for a reconciled ADD or UPDATE action."""
-    if action_text in classified_by_text:
+    matched_text: Optional[str] = None
+    action_category = action.get("category")
+
+    if isinstance(action_category, str) and action_category in action_classified_by_category:
+        resolved = deepcopy(action_classified_by_category[action_category])
+    elif isinstance(action_category, str) and action_category in classified_by_category:
+        resolved = deepcopy(classified_by_category[action_category])
+    elif action_text in classified_by_text:
         resolved = deepcopy(classified_by_text[action_text])
-    elif default_classified_meta is not None:
-        resolved = deepcopy(default_classified_meta)
+        matched_text = action_text
+    elif uniform_classified_meta is not None:
+        resolved = deepcopy(uniform_classified_meta)
+    elif classified_by_text:
+        matched_text = _match_source_fact_text(action_text, valid_extracted, embed_map)
+        if matched_text is not None and matched_text in classified_by_text:
+            resolved = deepcopy(classified_by_text[matched_text])
+        else:
+            resolved = deepcopy(base_metadata)
     else:
         resolved = deepcopy(base_metadata)
+
+    if is_update and (extraction_policy is not None or expiration_explicit) and "expiration_date" not in resolved:
+        resolved["expiration_date"] = None
+
     attributed_to = attributed_by_text.get(action_text)
-    if attributed_to is None and len(attributed_by_text) == 1:
-        attributed_to = next(iter(attributed_by_text.values()))
+    if attributed_to is None and attributed_by_text:
+        if len(set(attributed_by_text.values())) == 1:
+            attributed_to = next(iter(attributed_by_text.values()))
+        else:
+            if matched_text is None:
+                matched_text = _match_source_fact_text(action_text, valid_extracted, embed_map)
+            if matched_text is not None:
+                attributed_to = attributed_by_text.get(matched_text)
     return resolved, attributed_to
 
 
@@ -1462,9 +1633,13 @@ class Memory(MemoryBase):
         extraction_policy: Optional[ExtractionPolicy],
         expiration_explicit: bool,
     ):
-        valid_extracted, classified_by_text, attributed_by_text, default_classified_meta = (
-            _precompute_extraction_metadata(extracted_memories, metadata, extraction_policy, expiration_explicit)
-        )
+        (
+            valid_extracted,
+            classified_by_text,
+            classified_by_category,
+            attributed_by_text,
+            uniform_classified_meta,
+        ) = _precompute_extraction_metadata(extracted_memories, metadata, extraction_policy, expiration_explicit)
         if not valid_extracted:
             self.db.save_messages(messages, session_scope)
             return []
@@ -1520,7 +1695,9 @@ class Memory(MemoryBase):
             )
             return returned_memories
 
-        update_prompt = get_update_memory_messages(reconciliation_existing, mem_texts, update_memory_prompt)
+        update_prompt = _build_reconciliation_prompt(
+            reconciliation_existing, valid_extracted, update_memory_prompt, extraction_policy
+        )
         try:
             update_response = self.llm.generate_response(
                 messages=[{"role": "user", "content": update_prompt}],
@@ -1536,6 +1713,10 @@ class Memory(MemoryBase):
             logger.error(f"Error parsing memory update response: {e}")
             self.db.save_messages(messages, session_scope)
             return []
+
+        action_classified_by_category = _validate_reconciled_action_categories(
+            actions, metadata, extraction_policy, expiration_explicit
+        )
 
         missing_texts = _collect_missing_action_texts(actions, embed_map)
         if missing_texts:
@@ -1559,7 +1740,19 @@ class Memory(MemoryBase):
                 if not action_text:
                     continue
                 add_meta, attributed_to = _resolve_reconciled_action_metadata(
-                    action_text, metadata, classified_by_text, attributed_by_text, default_classified_meta
+                    action,
+                    action_text,
+                    metadata,
+                    valid_extracted,
+                    embed_map,
+                    classified_by_text,
+                    classified_by_category,
+                    action_classified_by_category,
+                    attributed_by_text,
+                    uniform_classified_meta,
+                    is_update=False,
+                    extraction_policy=extraction_policy,
+                    expiration_explicit=expiration_explicit,
                 )
                 add_items.append(
                     {"text": action_text, "attributed_to": attributed_to, "precomputed_metadata": add_meta}
@@ -1575,7 +1768,19 @@ class Memory(MemoryBase):
                 processed_existing_ids.add(real_key)
                 mutated_existing_ids.add(real_key)
                 update_meta, attributed_to = _resolve_reconciled_action_metadata(
-                    action_text, metadata, classified_by_text, attributed_by_text, default_classified_meta
+                    action,
+                    action_text,
+                    metadata,
+                    valid_extracted,
+                    embed_map,
+                    classified_by_text,
+                    classified_by_category,
+                    action_classified_by_category,
+                    attributed_by_text,
+                    uniform_classified_meta,
+                    is_update=True,
+                    extraction_policy=extraction_policy,
+                    expiration_explicit=expiration_explicit,
                 )
                 if attributed_to:
                     update_meta["attributed_to"] = attributed_to
@@ -3346,9 +3551,13 @@ class AsyncMemory(MemoryBase):
         extraction_policy: Optional[ExtractionPolicy],
         expiration_explicit: bool,
     ):
-        valid_extracted, classified_by_text, attributed_by_text, default_classified_meta = (
-            _precompute_extraction_metadata(extracted_memories, metadata, extraction_policy, expiration_explicit)
-        )
+        (
+            valid_extracted,
+            classified_by_text,
+            classified_by_category,
+            attributed_by_text,
+            uniform_classified_meta,
+        ) = _precompute_extraction_metadata(extracted_memories, metadata, extraction_policy, expiration_explicit)
         if not valid_extracted:
             await asyncio.to_thread(self.db.save_messages, messages, session_scope)
             return []
@@ -3405,7 +3614,9 @@ class AsyncMemory(MemoryBase):
             )
             return returned_memories
 
-        update_prompt = get_update_memory_messages(reconciliation_existing, mem_texts, update_memory_prompt)
+        update_prompt = _build_reconciliation_prompt(
+            reconciliation_existing, valid_extracted, update_memory_prompt, extraction_policy
+        )
         try:
             update_response = await asyncio.to_thread(
                 self.llm.generate_response,
@@ -3422,6 +3633,10 @@ class AsyncMemory(MemoryBase):
             logger.error(f"Error parsing memory update response (async): {e}")
             await asyncio.to_thread(self.db.save_messages, messages, session_scope)
             return []
+
+        action_classified_by_category = _validate_reconciled_action_categories(
+            actions, metadata, extraction_policy, expiration_explicit
+        )
 
         missing_texts = _collect_missing_action_texts(actions, embed_map)
         if missing_texts:
@@ -3445,7 +3660,19 @@ class AsyncMemory(MemoryBase):
                 if not action_text:
                     continue
                 add_meta, attributed_to = _resolve_reconciled_action_metadata(
-                    action_text, metadata, classified_by_text, attributed_by_text, default_classified_meta
+                    action,
+                    action_text,
+                    metadata,
+                    valid_extracted,
+                    embed_map,
+                    classified_by_text,
+                    classified_by_category,
+                    action_classified_by_category,
+                    attributed_by_text,
+                    uniform_classified_meta,
+                    is_update=False,
+                    extraction_policy=extraction_policy,
+                    expiration_explicit=expiration_explicit,
                 )
                 add_items.append(
                     {"text": action_text, "attributed_to": attributed_to, "precomputed_metadata": add_meta}
@@ -3461,7 +3688,19 @@ class AsyncMemory(MemoryBase):
                 processed_existing_ids.add(real_key)
                 mutated_existing_ids.add(real_key)
                 update_meta, attributed_to = _resolve_reconciled_action_metadata(
-                    action_text, metadata, classified_by_text, attributed_by_text, default_classified_meta
+                    action,
+                    action_text,
+                    metadata,
+                    valid_extracted,
+                    embed_map,
+                    classified_by_text,
+                    classified_by_category,
+                    action_classified_by_category,
+                    attributed_by_text,
+                    uniform_classified_meta,
+                    is_update=True,
+                    extraction_policy=extraction_policy,
+                    expiration_explicit=expiration_explicit,
                 )
                 if attributed_to:
                     update_meta["attributed_to"] = attributed_to

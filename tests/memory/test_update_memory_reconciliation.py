@@ -262,3 +262,125 @@ async def test_extraction_policy_validates_before_stage2_and_persists_on_update(
     payload = memory.vector_store.update.call_args.kwargs["payload"]
     assert payload["categories"] == ["alpha"]
     assert payload["extraction_policy_version"] == 2
+    assert payload["expiration_date"] is None
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_preserves_per_fact_classification_when_rephrased(memory):
+    policy = ExtractionPolicy(
+        version=4,
+        categories=[
+            ExtractionCategory(name="temporary", description="Short-term tasks", ttl_days=2),
+            ExtractionCategory(name="permanent", description="Durable preferences"),
+        ],
+    )
+    memory.custom_update_memory_prompt = "Reconcile multi-category facts."
+    existing_doc = Mock(
+        id="uuid-pg16",
+        payload={"data": "User prefers PostgreSQL 16", "user_id": "u1", "hash": "hash-pg16"},
+    )
+    memory.vector_store.search.return_value = [existing_doc]
+    memory.vector_store.get.return_value = existing_doc
+    memory.llm.generate_response.side_effect = [
+        (
+            '{"memory": ['
+            '{"text": "Temporary task: renew SSL cert this week", "category": "temporary"}, '
+            '{"text": "User prefers PostgreSQL 17", "category": "permanent"}'
+            "]}"
+        ),
+        (
+            '{"memory": ['
+            '{"id": "0", "text": "User prefers PostgreSQL 17 for all services", '
+            '"event": "UPDATE", "old_memory": "User prefers PostgreSQL 16"}, '
+            '{"id": "1", "text": "Renew SSL cert before Friday", "event": "ADD"}'
+            "]}"
+        ),
+    ]
+
+    result = await _resolve(
+        memory.add("Renew SSL cert this week and switch preference to PostgreSQL 17", user_id="u1", extraction_policy=policy)
+    )
+
+    assert len(result["results"]) == 2
+    stage2_prompt = memory.llm.generate_response.call_args_list[1].kwargs["messages"][0]["content"]
+    assert '"category": "temporary"' in stage2_prompt
+    assert '"category": "permanent"' in stage2_prompt
+
+    update_payload = memory.vector_store.update.call_args.kwargs["payload"]
+    assert update_payload["categories"] == ["permanent"]
+    assert update_payload["expiration_date"] is None
+
+    insert_payload = memory.vector_store.insert.call_args.kwargs["payloads"][0]
+    assert insert_payload["categories"] == ["temporary"]
+    assert isinstance(insert_payload["expiration_date"], str)
+
+    # Explicit category from Stage-2 wins even when text is completely rewritten; bad category aborts before mutation.
+    memory.vector_store.update.reset_mock()
+    memory.vector_store.insert.reset_mock()
+    memory.llm.generate_response.side_effect = [
+        (
+            '{"memory": ['
+            '{"text": "Temporary task: renew SSL cert this week", "category": "temporary"}, '
+            '{"text": "User prefers PostgreSQL 17", "category": "permanent"}'
+            "]}"
+        ),
+        (
+            '{"memory": ['
+            '{"id": "0", "text": "Primary relational datastore standardized on PG17", '
+            '"category": "permanent", "event": "UPDATE", "old_memory": "User prefers PostgreSQL 16"}'
+            "]}"
+        ),
+    ]
+    await _resolve(memory.add("Standardized on PG17", user_id="u1", extraction_policy=policy))
+    assert memory.vector_store.update.call_args.kwargs["payload"]["categories"] == ["permanent"]
+    assert memory.vector_store.update.call_args.kwargs["payload"]["expiration_date"] is None
+
+    memory.vector_store.update.reset_mock()
+    memory.llm.generate_response.side_effect = [
+        '{"memory": [{"text": "User prefers PostgreSQL 17", "category": "permanent"}]}',
+        '{"memory": [{"id": "0", "text": "PG17", "category": "bogus", "event": "UPDATE"}]}',
+    ]
+    with pytest.raises(LLMError):
+        await _resolve(memory.add("Standardized on PG17", user_id="u1", extraction_policy=policy))
+    memory.vector_store.update.assert_not_called()
+    memory.vector_store.insert.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_update_into_permanent_category_clears_obsolete_expiration(memory):
+    policy = ExtractionPolicy(
+        version=5,
+        categories=[
+            ExtractionCategory(name="temporary", description="Short-term trials", ttl_days=2),
+            ExtractionCategory(name="permanent", description="Confirmed architecture"),
+        ],
+    )
+    memory.custom_update_memory_prompt = "Promote confirmed trials to permanent."
+    existing_doc = Mock(
+        id="uuid-trial",
+        payload={
+            "data": "Trialing FastAPI + pgvector for two days",
+            "user_id": "u1",
+            "hash": "hash-trial",
+            "categories": ["temporary"],
+            "expiration_date": "2026-12-20",
+            "created_at": "2026-12-15T01:00:00+00:00",
+        },
+    )
+    memory.vector_store.search.return_value = [existing_doc]
+    memory.vector_store.get.return_value = existing_doc
+    memory.llm.generate_response.side_effect = [
+        '{"memory": [{"text": "User permanently adopted FastAPI + pgvector", "category": "permanent"}]}',
+        (
+            '{"memory": [{"id": "0", "text": "User permanently adopted FastAPI + pgvector", '
+            '"event": "UPDATE", "old_memory": "Trialing FastAPI + pgvector for two days"}]}'
+        ),
+    ]
+
+    result = await _resolve(memory.add("FastAPI + pgvector is now permanent", user_id="u1", extraction_policy=policy))
+
+    assert len(result["results"]) == 1
+    assert result["results"][0]["event"] == "UPDATE"
+    payload = memory.vector_store.update.call_args.kwargs["payload"]
+    assert payload["categories"] == ["permanent"]
+    assert payload["expiration_date"] is None
