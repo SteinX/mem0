@@ -777,25 +777,154 @@ def _collect_existing_hashes(
     existing_results: Any,
     existing_by_id: Dict[str, Any],
     mutated_existing_ids: set[str],
+    *,
+    fallback_to_data: bool = False,
 ) -> set[str]:
-    """Collect content hashes from non-mutated existing memories for ADD deduplication."""
+    """Collect content hashes from non-mutated active existing memories for ADD deduplication."""
     hashes: set[str] = set()
     for mem_key, mem in existing_by_id.items():
         if mem_key in mutated_existing_ids:
             continue
         payload = getattr(mem, "payload", None) or {}
+        if _payload_is_expired(payload):
+            continue
         h = payload.get("hash")
         if h:
             hashes.add(h)
+        if fallback_to_data:
+            data = payload.get("data")
+            if isinstance(data, str) and data:
+                hashes.add(hashlib.md5(data.encode()).hexdigest())
     for mem in existing_results or []:
         raw_id = getattr(mem, "id", None)
         if raw_id is not None and str(raw_id) in mutated_existing_ids:
             continue
         payload = getattr(mem, "payload", None) or {}
+        if _payload_is_expired(payload):
+            continue
         h = payload.get("hash")
         if h:
             hashes.add(h)
+        if fallback_to_data:
+            data = payload.get("data")
+            if isinstance(data, str) and data:
+                hashes.add(hashlib.md5(data.encode()).hexdigest())
     return hashes
+
+
+def _plan_reconciliation_actions(
+    actions: list[Any],
+    uuid_map: Dict[str, Any],
+    existing_text_by_id: Dict[str, str],
+    base_metadata: Dict[str, Any],
+    valid_extracted: list[Dict[str, Any]],
+    embed_map: Dict[str, Any],
+    classified_by_text: Dict[str, Dict[str, Any]],
+    classified_by_category: Dict[str, Dict[str, Any]],
+    action_classified_by_category: Dict[str, Dict[str, Any]],
+    attributed_by_text: Dict[str, str],
+    uniform_classified_meta: Optional[Dict[str, Any]],
+    *,
+    extraction_policy: Optional[ExtractionPolicy],
+    expiration_explicit: bool,
+):
+    """Parse Stage-2 reconciliation actions into planned updates, deletes, and adds."""
+    processed_existing_ids: set[str] = set()
+    planned_updates: list[tuple[Any, str, str, Dict[str, Any], Any]] = []
+    planned_deletes: list[tuple[Any, str, str]] = []
+    planned_adds: list[Dict[str, Any]] = []
+
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        event = str(action.get("event", "")).upper()
+        raw_id = action.get("id")
+        action_id = str(raw_id) if raw_id is not None else None
+        raw_text = action.get("text")
+        action_text = raw_text.strip() if isinstance(raw_text, str) else ""
+
+        if event == "ADD":
+            if not action_text:
+                continue
+            add_meta, attributed_to = _resolve_reconciled_action_metadata(
+                action,
+                action_text,
+                base_metadata,
+                valid_extracted,
+                embed_map,
+                classified_by_text,
+                classified_by_category,
+                action_classified_by_category,
+                attributed_by_text,
+                uniform_classified_meta,
+                is_update=False,
+                extraction_policy=extraction_policy,
+                expiration_explicit=expiration_explicit,
+            )
+            planned_adds.append(
+                {"text": action_text, "attributed_to": attributed_to, "precomputed_metadata": add_meta}
+            )
+        elif event == "UPDATE":
+            real_id = uuid_map.get(action_id) if action_id is not None else None
+            if real_id is None:
+                logger.warning("Skipping UPDATE for unknown memory id %s", action_id)
+                continue
+            real_key = str(real_id)
+            if real_key in processed_existing_ids or not action_text:
+                continue
+            processed_existing_ids.add(real_key)
+            update_meta, attributed_to = _resolve_reconciled_action_metadata(
+                action,
+                action_text,
+                base_metadata,
+                valid_extracted,
+                embed_map,
+                classified_by_text,
+                classified_by_category,
+                action_classified_by_category,
+                attributed_by_text,
+                uniform_classified_meta,
+                is_update=True,
+                extraction_policy=extraction_policy,
+                expiration_explicit=expiration_explicit,
+            )
+            if attributed_to:
+                update_meta["attributed_to"] = attributed_to
+            previous_memory = action.get("old_memory") or existing_text_by_id.get(real_key)
+            planned_updates.append((real_id, real_key, action_text, update_meta, previous_memory))
+        elif event == "DELETE":
+            real_id = uuid_map.get(action_id) if action_id is not None else None
+            if real_id is None:
+                logger.warning("Skipping DELETE for unknown memory id %s", action_id)
+                continue
+            real_key = str(real_id)
+            if real_key in processed_existing_ids:
+                continue
+            processed_existing_ids.add(real_key)
+            delete_text = action_text or existing_text_by_id.get(real_key, "")
+            planned_deletes.append((real_id, real_key, delete_text))
+
+    return planned_updates, planned_deletes, planned_adds
+
+
+def _prepare_reconciliation_add_records(
+    planned_adds: list[Dict[str, Any]],
+    base_metadata: Dict[str, Any],
+    embed_map: Dict[str, Any],
+    active_hashes: set[str],
+    seen_update_hashes: set[str],
+) -> tuple[list[Any], bool]:
+    """Build Stage-2 ADD records and flag non-duplicate replacement texts dropped for missing embeddings."""
+    if not planned_adds:
+        return [], False
+    dedup_hashes = active_hashes | seen_update_hashes
+    missing_embeddings = any(
+        item["text"] not in embed_map
+        and hashlib.md5(item["text"].encode()).hexdigest() not in dedup_hashes
+        for item in planned_adds
+    )
+    records = _build_v3_add_records(planned_adds, base_metadata, embed_map, dedup_hashes)
+    return records, missing_embeddings
 
 
 def _build_v3_add_records(
@@ -1676,10 +1805,7 @@ class Memory(MemoryBase):
                 }
                 for item in valid_extracted
             ]
-            active_existing = [
-                mem for mem in (existing_results or []) if not _payload_is_expired(getattr(mem, "payload", None))
-            ]
-            existing_hashes = _collect_existing_hashes(active_existing, {}, set())
+            existing_hashes = _collect_existing_hashes(existing_results, {}, set(), fallback_to_data=True)
             records = _build_v3_add_records(add_items, metadata, embed_map, existing_hashes)
             if not records:
                 self.db.save_messages(messages, session_scope)
@@ -1722,105 +1848,76 @@ class Memory(MemoryBase):
         if missing_texts:
             embed_map.update(self._embed_texts_map(missing_texts))
 
-        processed_existing_ids: set[str] = set()
-        mutated_existing_ids: set[str] = set()
-        reconciled_results: list[Dict[str, Any]] = []
-        add_items: list[Dict[str, Any]] = []
+        planned_updates, planned_deletes, planned_adds = _plan_reconciliation_actions(
+            actions,
+            uuid_map,
+            existing_text_by_id,
+            metadata,
+            valid_extracted,
+            embed_map,
+            classified_by_text,
+            classified_by_category,
+            action_classified_by_category,
+            attributed_by_text,
+            uniform_classified_meta,
+            extraction_policy=extraction_policy,
+            expiration_explicit=expiration_explicit,
+        )
 
-        for action in actions:
-            if not isinstance(action, dict):
+        planned_mutated_ids = {item[1] for item in planned_updates} | {item[1] for item in planned_deletes}
+        active_hashes = _collect_existing_hashes(
+            existing_results, existing_by_id, planned_mutated_ids, fallback_to_data=True
+        )
+
+        # Phase A: Execute UPDATEs first and deduplicate updates converging on identical content.
+        seen_update_hashes: set[str] = set()
+        update_results: list[Dict[str, Any]] = []
+        redundant_update_deletes: list[tuple[Any, str, str]] = []
+        for real_id, real_key, action_text, update_meta, previous_memory in planned_updates:
+            new_hash = hashlib.md5(action_text.encode()).hexdigest()
+            if new_hash in active_hashes or new_hash in seen_update_hashes:
+                redundant_update_deletes.append((real_id, real_key, existing_text_by_id.get(real_key, "")))
                 continue
-            event = str(action.get("event", "")).upper()
-            raw_id = action.get("id")
-            action_id = str(raw_id) if raw_id is not None else None
-            raw_text = action.get("text")
-            action_text = raw_text.strip() if isinstance(raw_text, str) else ""
+            self._update_memory(real_id, action_text, embed_map, update_meta)
+            seen_update_hashes.add(new_hash)
+            update_results.append(
+                {
+                    "id": real_id,
+                    "memory": action_text,
+                    "event": "UPDATE",
+                    "previous_memory": previous_memory,
+                }
+            )
 
-            if event == "ADD":
-                if not action_text:
-                    continue
-                add_meta, attributed_to = _resolve_reconciled_action_metadata(
-                    action,
-                    action_text,
-                    metadata,
-                    valid_extracted,
-                    embed_map,
-                    classified_by_text,
-                    classified_by_category,
-                    action_classified_by_category,
-                    attributed_by_text,
-                    uniform_classified_meta,
-                    is_update=False,
-                    extraction_policy=extraction_policy,
-                    expiration_explicit=expiration_explicit,
-                )
-                add_items.append(
-                    {"text": action_text, "attributed_to": attributed_to, "precomputed_metadata": add_meta}
-                )
-            elif event == "UPDATE":
-                real_id = uuid_map.get(action_id) if action_id is not None else None
-                if real_id is None:
-                    logger.warning("Skipping UPDATE for unknown memory id %s", action_id)
-                    continue
-                real_key = str(real_id)
-                if real_key in processed_existing_ids or not action_text:
-                    continue
-                processed_existing_ids.add(real_key)
-                mutated_existing_ids.add(real_key)
-                update_meta, attributed_to = _resolve_reconciled_action_metadata(
-                    action,
-                    action_text,
-                    metadata,
-                    valid_extracted,
-                    embed_map,
-                    classified_by_text,
-                    classified_by_category,
-                    action_classified_by_category,
-                    attributed_by_text,
-                    uniform_classified_meta,
-                    is_update=True,
-                    extraction_policy=extraction_policy,
-                    expiration_explicit=expiration_explicit,
-                )
-                if attributed_to:
-                    update_meta["attributed_to"] = attributed_to
-                self._update_memory(real_id, action_text, embed_map, update_meta)
-                reconciled_results.append(
-                    {
-                        "id": real_id,
-                        "memory": action_text,
-                        "event": "UPDATE",
-                        "previous_memory": action.get("old_memory") or existing_text_by_id.get(real_key),
-                    }
-                )
-            elif event == "DELETE":
-                real_id = uuid_map.get(action_id) if action_id is not None else None
-                if real_id is None:
-                    logger.warning("Skipping DELETE for unknown memory id %s", action_id)
-                    continue
-                real_key = str(real_id)
-                if real_key in processed_existing_ids:
-                    continue
-                processed_existing_ids.add(real_key)
-                mutated_existing_ids.add(real_key)
-                self._delete_memory(real_id, existing_by_id.get(real_key))
-                reconciled_results.append(
-                    {
-                        "id": real_id,
-                        "memory": action_text or existing_text_by_id.get(real_key, ""),
-                        "event": "DELETE",
-                    }
-                )
-
+        # Phase B: Persist replacement ADDs BEFORE deleting obsolete entries so failed replacements never drop facts.
         add_results: list[Dict[str, Any]] = []
-        if add_items:
-            existing_hashes = _collect_existing_hashes(existing_results, existing_by_id, mutated_existing_ids)
-            records = _build_v3_add_records(add_items, metadata, embed_map, existing_hashes)
-            if records:
-                persisted_records = self._persist_v3_records(records, search_filters, messages, session_scope)
-                add_results = [{"id": r[0], "memory": r[1], "event": "ADD"} for r in persisted_records]
+        records, add_persistence_incomplete = _prepare_reconciliation_add_records(
+            planned_adds, metadata, embed_map, active_hashes, seen_update_hashes
+        )
+        if records:
+            persisted_records = self._persist_v3_records(records, search_filters, messages, session_scope)
+            if len(persisted_records) < len(records):
+                add_persistence_incomplete = True
+            add_results = [{"id": r[0], "memory": r[1], "event": "ADD"} for r in persisted_records]
 
-        returned_memories = reconciled_results + add_results
+        # Phase C: Delete redundant updated memories and confirmed-replaced DELETE targets.
+        delete_results: list[Dict[str, Any]] = []
+        for real_id, real_key, delete_text in redundant_update_deletes:
+            self._delete_memory(real_id, existing_by_id.get(real_key))
+            delete_results.append({"id": real_id, "memory": delete_text, "event": "DELETE"})
+
+        if planned_deletes:
+            if add_persistence_incomplete:
+                logger.warning(
+                    "Skipping %d Stage-2 DELETE action(s) because replacement ADD persistence was incomplete",
+                    len(planned_deletes),
+                )
+            else:
+                for real_id, real_key, delete_text in planned_deletes:
+                    self._delete_memory(real_id, existing_by_id.get(real_key))
+                    delete_results.append({"id": real_id, "memory": delete_text, "event": "DELETE"})
+
+        returned_memories = update_results + delete_results + add_results
         self.db.save_messages(messages, session_scope)
         keys, encoded_ids = process_telemetry_filters(filters)
         capture_event(
@@ -3595,10 +3692,7 @@ class AsyncMemory(MemoryBase):
                 }
                 for item in valid_extracted
             ]
-            active_existing = [
-                mem for mem in (existing_results or []) if not _payload_is_expired(getattr(mem, "payload", None))
-            ]
-            existing_hashes = _collect_existing_hashes(active_existing, {}, set())
+            existing_hashes = _collect_existing_hashes(existing_results, {}, set(), fallback_to_data=True)
             records = _build_v3_add_records(add_items, metadata, embed_map, existing_hashes)
             if not records:
                 await asyncio.to_thread(self.db.save_messages, messages, session_scope)
@@ -3642,105 +3736,76 @@ class AsyncMemory(MemoryBase):
         if missing_texts:
             embed_map.update(await self._embed_texts_map_async(missing_texts))
 
-        processed_existing_ids: set[str] = set()
-        mutated_existing_ids: set[str] = set()
-        reconciled_results: list[Dict[str, Any]] = []
-        add_items: list[Dict[str, Any]] = []
+        planned_updates, planned_deletes, planned_adds = _plan_reconciliation_actions(
+            actions,
+            uuid_map,
+            existing_text_by_id,
+            metadata,
+            valid_extracted,
+            embed_map,
+            classified_by_text,
+            classified_by_category,
+            action_classified_by_category,
+            attributed_by_text,
+            uniform_classified_meta,
+            extraction_policy=extraction_policy,
+            expiration_explicit=expiration_explicit,
+        )
 
-        for action in actions:
-            if not isinstance(action, dict):
+        planned_mutated_ids = {item[1] for item in planned_updates} | {item[1] for item in planned_deletes}
+        active_hashes = _collect_existing_hashes(
+            existing_results, existing_by_id, planned_mutated_ids, fallback_to_data=True
+        )
+
+        # Phase A: Execute UPDATEs first and deduplicate updates converging on identical content.
+        seen_update_hashes: set[str] = set()
+        update_results: list[Dict[str, Any]] = []
+        redundant_update_deletes: list[tuple[Any, str, str]] = []
+        for real_id, real_key, action_text, update_meta, previous_memory in planned_updates:
+            new_hash = hashlib.md5(action_text.encode()).hexdigest()
+            if new_hash in active_hashes or new_hash in seen_update_hashes:
+                redundant_update_deletes.append((real_id, real_key, existing_text_by_id.get(real_key, "")))
                 continue
-            event = str(action.get("event", "")).upper()
-            raw_id = action.get("id")
-            action_id = str(raw_id) if raw_id is not None else None
-            raw_text = action.get("text")
-            action_text = raw_text.strip() if isinstance(raw_text, str) else ""
+            await self._update_memory(real_id, action_text, embed_map, update_meta)
+            seen_update_hashes.add(new_hash)
+            update_results.append(
+                {
+                    "id": real_id,
+                    "memory": action_text,
+                    "event": "UPDATE",
+                    "previous_memory": previous_memory,
+                }
+            )
 
-            if event == "ADD":
-                if not action_text:
-                    continue
-                add_meta, attributed_to = _resolve_reconciled_action_metadata(
-                    action,
-                    action_text,
-                    metadata,
-                    valid_extracted,
-                    embed_map,
-                    classified_by_text,
-                    classified_by_category,
-                    action_classified_by_category,
-                    attributed_by_text,
-                    uniform_classified_meta,
-                    is_update=False,
-                    extraction_policy=extraction_policy,
-                    expiration_explicit=expiration_explicit,
-                )
-                add_items.append(
-                    {"text": action_text, "attributed_to": attributed_to, "precomputed_metadata": add_meta}
-                )
-            elif event == "UPDATE":
-                real_id = uuid_map.get(action_id) if action_id is not None else None
-                if real_id is None:
-                    logger.warning("Skipping UPDATE for unknown memory id %s", action_id)
-                    continue
-                real_key = str(real_id)
-                if real_key in processed_existing_ids or not action_text:
-                    continue
-                processed_existing_ids.add(real_key)
-                mutated_existing_ids.add(real_key)
-                update_meta, attributed_to = _resolve_reconciled_action_metadata(
-                    action,
-                    action_text,
-                    metadata,
-                    valid_extracted,
-                    embed_map,
-                    classified_by_text,
-                    classified_by_category,
-                    action_classified_by_category,
-                    attributed_by_text,
-                    uniform_classified_meta,
-                    is_update=True,
-                    extraction_policy=extraction_policy,
-                    expiration_explicit=expiration_explicit,
-                )
-                if attributed_to:
-                    update_meta["attributed_to"] = attributed_to
-                await self._update_memory(real_id, action_text, embed_map, update_meta)
-                reconciled_results.append(
-                    {
-                        "id": real_id,
-                        "memory": action_text,
-                        "event": "UPDATE",
-                        "previous_memory": action.get("old_memory") or existing_text_by_id.get(real_key),
-                    }
-                )
-            elif event == "DELETE":
-                real_id = uuid_map.get(action_id) if action_id is not None else None
-                if real_id is None:
-                    logger.warning("Skipping DELETE for unknown memory id %s", action_id)
-                    continue
-                real_key = str(real_id)
-                if real_key in processed_existing_ids:
-                    continue
-                processed_existing_ids.add(real_key)
-                mutated_existing_ids.add(real_key)
-                await self._delete_memory(real_id, existing_by_id.get(real_key))
-                reconciled_results.append(
-                    {
-                        "id": real_id,
-                        "memory": action_text or existing_text_by_id.get(real_key, ""),
-                        "event": "DELETE",
-                    }
-                )
-
+        # Phase B: Persist replacement ADDs BEFORE deleting obsolete entries so failed replacements never drop facts.
         add_results: list[Dict[str, Any]] = []
-        if add_items:
-            existing_hashes = _collect_existing_hashes(existing_results, existing_by_id, mutated_existing_ids)
-            records = _build_v3_add_records(add_items, metadata, embed_map, existing_hashes)
-            if records:
-                persisted_records = await self._persist_v3_records_async(records, search_filters, messages, session_scope)
-                add_results = [{"id": r[0], "memory": r[1], "event": "ADD"} for r in persisted_records]
+        records, add_persistence_incomplete = _prepare_reconciliation_add_records(
+            planned_adds, metadata, embed_map, active_hashes, seen_update_hashes
+        )
+        if records:
+            persisted_records = await self._persist_v3_records_async(records, search_filters, messages, session_scope)
+            if len(persisted_records) < len(records):
+                add_persistence_incomplete = True
+            add_results = [{"id": r[0], "memory": r[1], "event": "ADD"} for r in persisted_records]
 
-        returned_memories = reconciled_results + add_results
+        # Phase C: Delete redundant updated memories and confirmed-replaced DELETE targets.
+        delete_results: list[Dict[str, Any]] = []
+        for real_id, real_key, delete_text in redundant_update_deletes:
+            await self._delete_memory(real_id, existing_by_id.get(real_key))
+            delete_results.append({"id": real_id, "memory": delete_text, "event": "DELETE"})
+
+        if planned_deletes:
+            if add_persistence_incomplete:
+                logger.warning(
+                    "Skipping %d Stage-2 DELETE action(s) (async) because replacement ADD persistence was incomplete",
+                    len(planned_deletes),
+                )
+            else:
+                for real_id, real_key, delete_text in planned_deletes:
+                    await self._delete_memory(real_id, existing_by_id.get(real_key))
+                    delete_results.append({"id": real_id, "memory": delete_text, "event": "DELETE"})
+
+        returned_memories = update_results + delete_results + add_results
         await asyncio.to_thread(self.db.save_messages, messages, session_scope)
         keys, encoded_ids = process_telemetry_filters(effective_filters)
         capture_event(

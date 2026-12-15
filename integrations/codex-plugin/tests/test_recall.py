@@ -154,7 +154,7 @@ def test_native_hook_defaults_min_query_chars_to_30_and_honors_override(recall_s
     prompt_25_chars = "Check the database config"
     assert len(prompt_25_chars) == 25
 
-    # Without MEM0_CODE_MIN_QUERY_CHARS set, Codex adapter defaults to 30 chars.
+    # Without MEM0_CODE_MIN_QUERY_CHARS set, shared hook_runner defaults to 30 chars.
     assert invoke("user-prompt", prompt_25_chars, extra_env={"MEM0_CODE_MIN_QUERY_CHARS": None}).stdout == ""
     assert len(requests) == 0
 

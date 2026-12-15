@@ -138,3 +138,25 @@ def test_stop_captures_later_prompts_once(tmp_path):
         assert [m["content"] for m in messages] == ["First question", "First answer", "Next question", "Next answer"]
     finally:
         store.close()
+
+
+def test_antigravity_bundled_runtime_uses_round2_defaults_and_honors_overrides(monkeypatch) -> None:
+    core_dir = HOST / "core"
+    if str(core_dir) not in sys.path:
+        sys.path.insert(0, str(core_dir))
+    spec = importlib.util.spec_from_file_location("antigravity_bundled_hook_runner", core_dir / "hook_runner.py")
+    assert spec and spec.loader
+    bundled_hook_runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bundled_hook_runner)
+
+    assert bundled_hook_runner.DEFAULT_MIN_QUERY_CHARS == 30
+    assert bundled_hook_runner.DEFAULT_IDLE_FLUSH_SECONDS == 900
+
+    monkeypatch.delenv("MEM0_CODE_IDLE_FLUSH_SECONDS", raising=False)
+    assert bundled_hook_runner._idle_flush_seconds() == 900
+
+    monkeypatch.setenv("MEM0_CODE_IDLE_FLUSH_SECONDS", "0")
+    assert bundled_hook_runner._idle_flush_seconds() == 0
+
+    monkeypatch.setenv("MEM0_CODE_IDLE_FLUSH_SECONDS", "120")
+    assert bundled_hook_runner._idle_flush_seconds() == 120

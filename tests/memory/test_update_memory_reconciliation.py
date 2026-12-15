@@ -6,7 +6,7 @@ import pytest
 from mem0 import AsyncMemory, Memory
 from mem0.configs.base import MemoryConfig
 from mem0.configs.extraction import ExtractionCategory, ExtractionPolicy
-from mem0.exceptions import LLMError
+from mem0.exceptions import LLMError, VectorStoreError
 
 
 async def _resolve(value):
@@ -384,3 +384,201 @@ async def test_update_into_permanent_category_clears_obsolete_expiration(memory)
     payload = memory.vector_store.update.call_args.kwargs["payload"]
     assert payload["categories"] == ["permanent"]
     assert payload["expiration_date"] is None
+
+
+@pytest.mark.asyncio
+async def test_delete_and_add_persists_replacement_before_deleting_obsolete(memory):
+    memory.custom_update_memory_prompt = "Delete superseded ports."
+    existing_doc = Mock(
+        id="uuid-port-old",
+        payload={"data": "Mem0 server runs on port 8000", "user_id": "u1", "hash": "hash-port-old"},
+    )
+    memory.vector_store.search.return_value = [existing_doc]
+    memory.llm.generate_response.side_effect = [
+        '{"memory": [{"text": "Mem0 server runs on port 38888"}]}',
+        (
+            '{"memory": ['
+            '{"id": "0", "text": "Mem0 server runs on port 8000", "event": "DELETE"}, '
+            '{"id": "1", "text": "Mem0 server runs on port 38888", "event": "ADD"}'
+            "]}"
+        ),
+    ]
+
+    call_order = []
+    memory.vector_store.insert.side_effect = lambda **kwargs: call_order.append("insert")
+    memory.vector_store.delete.side_effect = lambda **kwargs: call_order.append("delete")
+
+    result = await _resolve(memory.add("Switch Mem0 server to port 38888", user_id="u1"))
+
+    assert call_order == ["insert", "delete"]
+    assert [item["event"] for item in result["results"]] == ["DELETE", "ADD"]
+
+
+@pytest.mark.asyncio
+async def test_delete_is_skipped_when_replacement_add_embedding_fails(memory):
+    memory.custom_update_memory_prompt = "Delete superseded ports."
+    existing_doc = Mock(
+        id="uuid-port-old",
+        payload={"data": "Mem0 server runs on port 8000", "user_id": "u1", "hash": "hash-port-old"},
+    )
+    memory.vector_store.search.return_value = [existing_doc]
+
+    def embed_batch_side_effect(texts, action="add"):
+        if any("Rephrased replacement" in text for text in texts):
+            raise RuntimeError("batch embed unavailable")
+        return [[0.1, 0.2] for _ in texts]
+
+    def embed_side_effect(text, action="add"):
+        if "Rephrased replacement" in text:
+            raise RuntimeError("embed unavailable")
+        return [0.1, 0.2]
+
+    memory.embedding_model.embed_batch.side_effect = embed_batch_side_effect
+    memory.embedding_model.embed.side_effect = embed_side_effect
+    memory.llm.generate_response.side_effect = [
+        '{"memory": [{"text": "New port info"}]}',
+        (
+            '{"memory": ['
+            '{"id": "0", "text": "Mem0 server runs on port 8000", "event": "DELETE"}, '
+            '{"id": "1", "text": "Rephrased replacement port 38888", "event": "ADD"}'
+            "]}"
+        ),
+    ]
+
+    result = await _resolve(memory.add("New port info", user_id="u1"))
+
+    memory.vector_store.insert.assert_not_called()
+    memory.vector_store.delete.assert_not_called()
+    assert result["results"] == []
+
+
+@pytest.mark.asyncio
+async def test_delete_is_skipped_when_replacement_add_insert_fails_or_partially_fails(memory):
+    memory.custom_update_memory_prompt = "Delete superseded ports."
+    existing_doc = Mock(
+        id="uuid-port-old",
+        payload={"data": "Mem0 server runs on port 8000", "user_id": "u1", "hash": "hash-port-old"},
+    )
+    memory.vector_store.search.return_value = [existing_doc]
+
+    # Full insert failure raises VectorStoreError before any DELETE runs.
+    memory.vector_store.insert.side_effect = RuntimeError("store down")
+    memory.llm.generate_response.side_effect = [
+        '{"memory": [{"text": "Mem0 server runs on port 38888"}]}',
+        (
+            '{"memory": ['
+            '{"id": "0", "text": "Mem0 server runs on port 8000", "event": "DELETE"}, '
+            '{"id": "1", "text": "Mem0 server runs on port 38888", "event": "ADD"}'
+            "]}"
+        ),
+    ]
+
+    with pytest.raises(VectorStoreError):
+        await _resolve(memory.add("Switch port to 38888", user_id="u1"))
+    memory.vector_store.delete.assert_not_called()
+
+    # Partial insert failure (one fallback insert succeeds, second raises) skips DELETEs.
+    memory.vector_store.insert.reset_mock()
+    memory.vector_store.delete.reset_mock()
+    insert_calls = 0
+
+    def partial_insert_side_effect(**kwargs):
+        nonlocal insert_calls
+        insert_calls += 1
+        if insert_calls in (1, 3):
+            raise RuntimeError("partial insert failure")
+        return None
+
+    memory.vector_store.insert.side_effect = partial_insert_side_effect
+    memory.llm.generate_response.side_effect = [
+        '{"memory": [{"text": "Replacement A"}, {"text": "Replacement B"}]}',
+        (
+            '{"memory": ['
+            '{"id": "0", "text": "Mem0 server runs on port 8000", "event": "DELETE"}, '
+            '{"id": "1", "text": "Replacement A", "event": "ADD"}, '
+            '{"id": "2", "text": "Replacement B", "event": "ADD"}'
+            "]}"
+        ),
+    ]
+
+    result = await _resolve(memory.add("Replace with A and B", user_id="u1"))
+
+    assert result["results"] == [{"id": result["results"][0]["id"], "memory": "Replacement A", "event": "ADD"}]
+    memory.vector_store.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_update_and_add_with_identical_text_deduplicates_add(memory):
+    memory.custom_update_memory_prompt = "Update existing facts cleanly."
+    existing_doc = Mock(
+        id="uuid-port",
+        payload={"data": "Port is 8000", "user_id": "u1", "hash": "hash-port"},
+    )
+    memory.vector_store.search.return_value = [existing_doc]
+    memory.vector_store.get.return_value = existing_doc
+    memory.llm.generate_response.side_effect = [
+        '{"memory": [{"text": "Port is 38888"}]}',
+        (
+            '{"memory": ['
+            '{"id": "0", "text": "Port is 38888", "event": "UPDATE", "old_memory": "Port is 8000"}, '
+            '{"id": "1", "text": "Port is 38888", "event": "ADD"}'
+            "]}"
+        ),
+    ]
+
+    result = await _resolve(memory.add("Port is 38888", user_id="u1"))
+
+    memory.vector_store.update.assert_called_once()
+    memory.vector_store.insert.assert_not_called()
+    assert result["results"] == [
+        {
+            "id": "uuid-port",
+            "memory": "Port is 38888",
+            "event": "UPDATE",
+            "previous_memory": "Port is 8000",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_converging_updates_deduplicate_without_leaving_stale_entry(memory):
+    memory.custom_update_memory_prompt = "Merge converging updates."
+    doc_0 = Mock(
+        id="uuid-0",
+        payload={"data": "Port 8000", "user_id": "u1", "hash": "hash-0"},
+    )
+    doc_1 = Mock(
+        id="uuid-1",
+        payload={"data": "Port 8080", "user_id": "u1", "hash": "hash-1"},
+    )
+    memory.vector_store.search.return_value = [doc_0, doc_1]
+    memory.vector_store.get.side_effect = lambda vector_id: doc_0 if vector_id == "uuid-0" else doc_1
+    memory.llm.generate_response.side_effect = [
+        '{"memory": [{"text": "Port is 38888"}]}',
+        (
+            '{"memory": ['
+            '{"id": "0", "text": "Port is 38888", "event": "UPDATE", "old_memory": "Port 8000"}, '
+            '{"id": "1", "text": "Port is 38888", "event": "UPDATE", "old_memory": "Port 8080"}'
+            "]}"
+        ),
+    ]
+
+    result = await _resolve(memory.add("Port is 38888", user_id="u1"))
+
+    memory.vector_store.update.assert_called_once()
+    assert memory.vector_store.update.call_args.kwargs["vector_id"] == "uuid-0"
+    memory.vector_store.delete.assert_called_once_with(vector_id="uuid-1")
+    memory.vector_store.insert.assert_not_called()
+    assert result["results"] == [
+        {
+            "id": "uuid-0",
+            "memory": "Port is 38888",
+            "event": "UPDATE",
+            "previous_memory": "Port 8000",
+        },
+        {
+            "id": "uuid-1",
+            "memory": "Port 8080",
+            "event": "DELETE",
+        },
+    ]

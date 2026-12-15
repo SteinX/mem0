@@ -36,7 +36,8 @@ from memory_core import (
 STALE_RUNNING_SECONDS = 300
 PENDING_EXPIRY_SECONDS = 7 * 24 * 60 * 60
 PENDING_LAUNCH_LIMIT = 5
-DEFAULT_IDLE_FLUSH_SECONDS = 300
+DEFAULT_MIN_QUERY_CHARS = 30
+DEFAULT_IDLE_FLUSH_SECONDS = 900
 
 _core_dir: Path = Path(__file__).resolve().parent
 
@@ -63,9 +64,9 @@ def first_prompt_memory_output(store: EvidenceStore, hook_input: dict) -> dict:
     """Recall on an eligible prompt, allowing one later retry after failure."""
     repo, session_id, prompt, _ = record_user_prompt(store, hook_input)
     try:
-        minimum_query_chars = int(os.environ.get("MEM0_CODE_MIN_QUERY_CHARS", "20"))
+        minimum_query_chars = int(os.environ.get("MEM0_CODE_MIN_QUERY_CHARS", str(DEFAULT_MIN_QUERY_CHARS)))
     except ValueError:
-        minimum_query_chars = 20
+        minimum_query_chars = DEFAULT_MIN_QUERY_CHARS
     if len(prompt.strip()) < max(minimum_query_chars, 1):
         return {}
     if not store.claim_automatic_recall(repo.identity, session_id):
