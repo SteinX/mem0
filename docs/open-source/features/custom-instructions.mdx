@@ -244,6 +244,12 @@ configured temporary categories. Expired facts are hidden from ordinary reads;
 `infer=False` bypasses extraction and classification. Test representative positive
 and irrelevant transcripts against your actual model before enabling a policy.
 
+## Stage-2 update reconciliation and self-hosted server overrides
+
+`MemoryConfig` also accepts an optional `custom_update_memory_prompt` string. When unset (`None`, the SDK default), `add()` stays single-pass additive. When configured, `add()` runs a second reconciliation pass over related active memories so completed, replaced, or invalidated states can `UPDATE` or `DELETE` obsolete entries via `get_update_memory_messages`.
+
+In the self-hosted REST server (`server/main.py`), `DEFAULT_CONFIG` enables tuned precision extraction (`custom_instructions`), Stage-2 reconciliation (`custom_update_memory_prompt`), and `temperature=0.0` by default. Deployments can override these across container rebuilds via `MEM0_LLM_TEMPERATURE`, `MEM0_CUSTOM_INSTRUCTIONS` / `MEM0_CUSTOM_INSTRUCTIONS_FILE`, and `MEM0_CUSTOM_UPDATE_MEMORY_PROMPT` / `MEM0_CUSTOM_UPDATE_MEMORY_PROMPT_FILE` (with `"off"`, `"none"`, or `"disabled"` to explicitly disable a prompt).
+
 ## Best practices
 
 1. **Be precise:** Call out the exact categories or fields you want to capture.

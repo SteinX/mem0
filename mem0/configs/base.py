@@ -1,7 +1,7 @@
 import os
 from typing import Any, Dict, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from mem0.configs.rerankers.config import RerankerConfig
 from mem0.configs.retrieval import RetrievalPolicy
@@ -57,6 +57,21 @@ class MemoryConfig(BaseModel):
         description="Custom instructions for fact extraction",
         default=None,
     )
+    custom_update_memory_prompt: Optional[str] = Field(
+        description="Custom prompt for reconciling extracted facts against existing memories (ADD/UPDATE/DELETE/NONE)",
+        default=None,
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_extraction_prompt(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("custom_instructions") is None:
+            legacy_prompt = data.get("custom_fact_extraction_prompt")
+            if legacy_prompt is not None:
+                copied = dict(data)
+                copied["custom_instructions"] = legacy_prompt
+                return copied
+        return data
 
 
 class AzureConfig(BaseModel):

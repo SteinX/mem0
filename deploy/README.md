@@ -40,6 +40,19 @@ embedding stack uses TEI `1.9.4` with BGE-M3 revision
 17.11 with pgvector 0.8.6. Set `MEM0_POSTGRES_IMAGE` to a verified immutable
 image reference before upgrading an existing database.
 
+## Extraction and reconciliation tuning
+
+The Core server ships with built-in Round 2 precision defaults:
+
+- `MEM0_LLM_TEMPERATURE` defaults to `0.0` for deterministic extraction and reconciliation.
+- `DEFAULT_CONFIG["custom_instructions"]` filters transient process noise, preserves explicit dates/timestamps/versions, and captures verified assistant conclusions alongside user facts.
+- `DEFAULT_CONFIG["custom_update_memory_prompt"]` enables Stage-2 memory reconciliation so completed, replaced, or updated facts `UPDATE` or `DELETE` obsolete intermediate entries instead of leaving stale states behind.
+
+To customize prompts or temperature across container rebuilds without losing saved database model/embedder overrides:
+
+- Set `MEM0_CUSTOM_INSTRUCTIONS_FILE_HOST` and/or `MEM0_CUSTOM_UPDATE_MEMORY_PROMPT_FILE_HOST` in `.env` to read-only host files (mounted at `/run/config/*.txt:ro`), or pass inline `MEM0_CUSTOM_INSTRUCTIONS` / `MEM0_CUSTOM_UPDATE_MEMORY_PROMPT` (and `MEM0_LLM_TEMPERATURE`) environment variables.
+- Precedence is: non-empty `*_FILE` > non-empty inline env var > persisted DB overrides > built-in defaults. Empty env vars or `/dev/null` mounts fall through to the built-in defaults; set `"off"`, `"none"`, or `"disabled"` to explicitly turn off either prompt.
+
 ## Publishing the server image
 
 In `SteinX/mem0`, publishing a GitHub Release with a version tag such as

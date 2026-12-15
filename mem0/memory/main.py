@@ -22,6 +22,7 @@ from mem0.configs.prompts import (
     AGENT_CONTEXT_SUFFIX,
     PROCEDURAL_MEMORY_SYSTEM_PROMPT,
     generate_additive_extraction_prompt,
+    get_update_memory_messages,
 )
 from mem0.configs.retrieval import RetrievalPolicy
 from mem0.exceptions import LLMError
@@ -454,6 +455,228 @@ def _payload_is_expired(payload: Optional[Dict[str, Any]]) -> bool:
         return False
 
 
+def _resolve_update_memory_prompt(instance) -> Optional[str]:
+    """Return configured Stage-2 reconciliation prompt text, or None if disabled."""
+    prompt = getattr(instance, "custom_update_memory_prompt", None)
+    if isinstance(prompt, str):
+        return prompt.strip() or None
+    config = getattr(instance, "config", None)
+    config_prompt = getattr(config, "custom_update_memory_prompt", None) if config is not None else None
+    if isinstance(config_prompt, str):
+        return config_prompt.strip() or None
+    return None
+
+
+def _parse_memory_actions(response: Any) -> list[dict[str, Any]]:
+    """Parse JSON `{"memory": [...]}` action list from an LLM extraction or update response."""
+    if not isinstance(response, str):
+        return []
+    cleaned = remove_code_blocks(response)
+    if not cleaned or not cleaned.strip():
+        return []
+    try:
+        parsed = json.loads(cleaned, strict=False)
+    except json.JSONDecodeError:
+        extracted = extract_json(cleaned)
+        parsed = json.loads(extracted, strict=False)
+    if not isinstance(parsed, dict):
+        return []
+    actions = parsed.get("memory", [])
+    return actions if isinstance(actions, list) else []
+
+
+def _precompute_extraction_metadata(
+    extracted_memories: list[Any],
+    base_metadata: Dict[str, Any],
+    extraction_policy: Optional[ExtractionPolicy],
+    expiration_explicit: bool,
+):
+    """Filter valid extracted items and validate/compute policy classification before reconciliation."""
+    valid_extracted: list[Dict[str, Any]] = []
+    classified_by_text: Dict[str, Dict[str, Any]] = {}
+    attributed_by_text: Dict[str, str] = {}
+    now = datetime.now(timezone.utc) if extraction_policy is not None else None
+
+    for item in extracted_memories:
+        if not isinstance(item, dict):
+            continue
+        raw_text = item.get("text")
+        if not isinstance(raw_text, str):
+            continue
+        text = raw_text.strip()
+        if not text:
+            continue
+        normalized_item = dict(item)
+        normalized_item["text"] = text
+        valid_extracted.append(normalized_item)
+        if extraction_policy is not None and text not in classified_by_text:
+            classified_by_text[text] = extraction_policy.classified_metadata(
+                deepcopy(base_metadata),
+                item.get("category"),
+                expiration_explicit=expiration_explicit,
+                now=now,
+            )
+        attributed_to = item.get("attributed_to")
+        if isinstance(attributed_to, str) and attributed_to and text not in attributed_by_text:
+            attributed_by_text[text] = attributed_to
+
+    default_classified_meta = next(iter(classified_by_text.values()), None)
+    return valid_extracted, classified_by_text, attributed_by_text, default_classified_meta
+
+
+def _collect_reconciliation_candidates(
+    initial_results: Any,
+    per_fact_result_lists: list[Any],
+    *,
+    max_candidates: int = 20,
+):
+    """Merge and deduplicate existing vector-store candidates for Stage-2 reconciliation."""
+    reconciliation_existing: list[Dict[str, str]] = []
+    uuid_mapping: Dict[str, Any] = {}
+    existing_by_id: Dict[str, Any] = {}
+    existing_text_by_id: Dict[str, str] = {}
+    seen_ids: set[str] = set()
+
+    for group in [initial_results or [], *(per_fact_result_lists or [])]:
+        for mem in group or []:
+            raw_id = getattr(mem, "id", None)
+            if raw_id is None:
+                continue
+            mem_key = str(raw_id)
+            if mem_key in seen_ids:
+                continue
+            payload = getattr(mem, "payload", None) or {}
+            if _payload_is_expired(payload):
+                continue
+            seen_ids.add(mem_key)
+            text = payload.get("data", "")
+            text_str = text if isinstance(text, str) else ""
+            idx_str = str(len(reconciliation_existing))
+            uuid_mapping[idx_str] = raw_id
+            existing_by_id[mem_key] = mem
+            existing_text_by_id[mem_key] = text_str
+            reconciliation_existing.append({"id": idx_str, "text": text_str})
+            if len(reconciliation_existing) >= max_candidates:
+                return reconciliation_existing, uuid_mapping, existing_by_id, existing_text_by_id
+
+    return reconciliation_existing, uuid_mapping, existing_by_id, existing_text_by_id
+
+
+def _resolve_reconciled_action_metadata(
+    action_text: str,
+    base_metadata: Dict[str, Any],
+    classified_by_text: Dict[str, Dict[str, Any]],
+    attributed_by_text: Dict[str, str],
+    default_classified_meta: Optional[Dict[str, Any]],
+) -> tuple[Dict[str, Any], Optional[str]]:
+    """Resolve metadata and attribution for a reconciled ADD or UPDATE action."""
+    if action_text in classified_by_text:
+        resolved = deepcopy(classified_by_text[action_text])
+    elif default_classified_meta is not None:
+        resolved = deepcopy(default_classified_meta)
+    else:
+        resolved = deepcopy(base_metadata)
+    attributed_to = attributed_by_text.get(action_text)
+    if attributed_to is None and len(attributed_by_text) == 1:
+        attributed_to = next(iter(attributed_by_text.values()))
+    return resolved, attributed_to
+
+
+def _collect_missing_action_texts(actions: list[Any], embed_map: Dict[str, Any]) -> list[str]:
+    """Return unique ADD/UPDATE action texts not already present in embed_map."""
+    missing: list[str] = []
+    seen: set[str] = set()
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        event = str(action.get("event", "")).upper()
+        if event not in {"ADD", "UPDATE"}:
+            continue
+        raw_text = action.get("text")
+        if not isinstance(raw_text, str):
+            continue
+        text = raw_text.strip()
+        if text and text not in embed_map and text not in seen:
+            seen.add(text)
+            missing.append(text)
+    return missing
+
+
+def _collect_existing_hashes(
+    existing_results: Any,
+    existing_by_id: Dict[str, Any],
+    mutated_existing_ids: set[str],
+) -> set[str]:
+    """Collect content hashes from non-mutated existing memories for ADD deduplication."""
+    hashes: set[str] = set()
+    for mem_key, mem in existing_by_id.items():
+        if mem_key in mutated_existing_ids:
+            continue
+        payload = getattr(mem, "payload", None) or {}
+        h = payload.get("hash")
+        if h:
+            hashes.add(h)
+    for mem in existing_results or []:
+        raw_id = getattr(mem, "id", None)
+        if raw_id is not None and str(raw_id) in mutated_existing_ids:
+            continue
+        payload = getattr(mem, "payload", None) or {}
+        h = payload.get("hash")
+        if h:
+            hashes.add(h)
+    return hashes
+
+
+def _build_v3_add_records(
+    items: list[Dict[str, Any]],
+    base_metadata: Dict[str, Any],
+    embed_map: Dict[str, Any],
+    existing_hashes: set[str],
+    *,
+    extraction_policy: Optional[ExtractionPolicy] = None,
+    expiration_explicit: bool = False,
+):
+    """Build `(memory_id, text, embedding, payload)` records with MD5 hash deduplication."""
+    records = []
+    seen_hashes: set[str] = set()
+    for item in items:
+        text = item.get("text")
+        if not text or text not in embed_map:
+            continue
+
+        mem_hash = hashlib.md5(text.encode()).hexdigest()
+        if mem_hash in existing_hashes or mem_hash in seen_hashes:
+            logger.debug(f"Skipping duplicate memory (hash match): {text[:50]}")
+            continue
+        seen_hashes.add(mem_hash)
+
+        precomputed = item.get("precomputed_metadata")
+        if precomputed is not None:
+            mem_metadata = deepcopy(precomputed)
+        else:
+            mem_metadata = deepcopy(base_metadata)
+            if extraction_policy is not None:
+                mem_metadata = extraction_policy.classified_metadata(
+                    mem_metadata,
+                    item.get("category"),
+                    expiration_explicit=expiration_explicit,
+                    now=datetime.now(timezone.utc),
+                )
+
+        memory_id = str(uuid.uuid4())
+        mem_metadata["data"] = text
+        mem_metadata["text_lemmatized"] = lemmatize_for_bm25(text)
+        mem_metadata["hash"] = mem_hash
+        if "created_at" not in mem_metadata:
+            mem_metadata["created_at"] = datetime.now(timezone.utc).isoformat()
+        mem_metadata["updated_at"] = mem_metadata["created_at"]
+        if item.get("attributed_to"):
+            mem_metadata["attributed_to"] = item["attributed_to"]
+
+        records.append((memory_id, text, embed_map[text], mem_metadata))
+    return records
+
+
 setup_config()
 logger = logging.getLogger(__name__)
 
@@ -507,6 +730,7 @@ class Memory(MemoryBase):
         self.collection_name = self.config.vector_store.config.collection_name
         self.api_version = self.config.version
         self.custom_instructions = self.config.custom_instructions
+        self.custom_update_memory_prompt = self.config.custom_update_memory_prompt
 
         # Initialize reranker if configured
         self.reranker = None
@@ -1008,65 +1232,74 @@ class Memory(MemoryBase):
             self.db.save_messages(messages, session_scope)
             return []
 
+        update_memory_prompt = _resolve_update_memory_prompt(self)
+        if update_memory_prompt is not None:
+            return self._reconcile_and_persist_v3(
+                extracted_memories=extracted_memories,
+                existing_results=existing_results,
+                messages=messages,
+                metadata=metadata,
+                filters=filters,
+                search_filters=search_filters,
+                session_scope=session_scope,
+                update_memory_prompt=update_memory_prompt,
+                extraction_policy=extraction_policy,
+                expiration_explicit=expiration_explicit,
+            )
+
         # Phase 3: Batch embed all extracted memory texts
         mem_texts = [m.get("text", "") for m in extracted_memories if m.get("text")]
-        try:
-            mem_embeddings_list = self.embedding_model.embed_batch(mem_texts, "add")
-            embed_map = dict(zip(mem_texts, mem_embeddings_list))
-        except Exception:
-            # Fallback: embed individually
-            embed_map = {}
-            for text in mem_texts:
-                try:
-                    embed_map[text] = self.embedding_model.embed(text, "add")
-                except Exception as e:
-                    logger.warning(f"Failed to embed memory text: {e}")
+        embed_map = self._embed_texts_map(mem_texts)
 
         # Phase 4: Per-memory CPU processing + Phase 5: Hash dedup
-        # Build set of existing hashes for dedup
-        existing_hashes = set()
-        for mem in existing_results:
-            h = mem.payload.get("hash") if hasattr(mem, "payload") and mem.payload else None
-            if h:
-                existing_hashes.add(h)
-
-        records = []  # (memory_id, text, embedding, payload)
-        seen_hashes = set()  # dedup within the current batch
-        for mem in extracted_memories:
-            text = mem.get("text")
-            if not text or text not in embed_map:
-                continue
-
-            mem_hash = hashlib.md5(text.encode()).hexdigest()
-            if mem_hash in existing_hashes or mem_hash in seen_hashes:
-                logger.debug(f"Skipping duplicate memory (hash match): {text[:50]}")
-                continue
-            seen_hashes.add(mem_hash)
-
-            text_lemmatized = lemmatize_for_bm25(text)
-
-            memory_id = str(uuid.uuid4())
-            mem_metadata = deepcopy(metadata)
-            if extraction_policy is not None:
-                mem_metadata = extraction_policy.classified_metadata(
-                    mem_metadata, mem.get("category"), expiration_explicit=expiration_explicit,
-                    now=datetime.now(timezone.utc),
-                )
-            mem_metadata["data"] = text
-            mem_metadata["text_lemmatized"] = text_lemmatized
-            mem_metadata["hash"] = mem_hash
-            if "created_at" not in mem_metadata:
-                mem_metadata["created_at"] = datetime.now(timezone.utc).isoformat()
-            mem_metadata["updated_at"] = mem_metadata["created_at"]
-            if mem.get("attributed_to"):
-                mem_metadata["attributed_to"] = mem["attributed_to"]
-
-            records.append((memory_id, text, embed_map[text], mem_metadata))
+        existing_hashes = _collect_existing_hashes(existing_results, {}, set())
+        records = _build_v3_add_records(
+            extracted_memories,
+            metadata,
+            embed_map,
+            existing_hashes,
+            extraction_policy=extraction_policy,
+            expiration_explicit=expiration_explicit,
+        )
 
         if not records:
             self.db.save_messages(messages, session_scope)
             return []
 
+        persisted_records = self._persist_v3_records(records, search_filters, messages, session_scope)
+
+        # Phase 8: Save messages + return
+        self.db.save_messages(messages, session_scope)
+
+        returned_memories = [
+            {"id": r[0], "memory": r[1], "event": "ADD"}
+            for r in persisted_records
+        ]
+
+        keys, encoded_ids = process_telemetry_filters(filters)
+        capture_event(
+            "mem0.add",
+            self,
+            {"version": self.api_version, "keys": keys, "encoded_ids": encoded_ids, "sync_type": "sync"},
+        )
+        return returned_memories
+
+    def _embed_texts_map(self, texts: list[str]) -> Dict[str, Any]:
+        if not texts:
+            return {}
+        try:
+            embeddings_list = self.embedding_model.embed_batch(texts, "add")
+            return dict(zip(texts, embeddings_list))
+        except Exception:
+            embed_map: Dict[str, Any] = {}
+            for text in texts:
+                try:
+                    embed_map[text] = self.embedding_model.embed(text, "add")
+                except Exception as e:
+                    logger.warning(f"Failed to embed memory text: {e}")
+            return embed_map
+
+    def _persist_v3_records(self, records, search_filters, messages, session_scope):
         # Phase 6: Batch persist
         all_vectors = [r[2] for r in records]
         all_ids = [r[0] for r in records]
@@ -1084,7 +1317,6 @@ class Memory(MemoryBase):
             )
             persisted_records = records
         except Exception:
-            # Fallback: insert one by one
             for rec in records:
                 try:
                     self.vector_store.insert(vectors=[rec[2]], ids=[rec[0]], payloads=[rec[3]])
@@ -1098,7 +1330,6 @@ class Memory(MemoryBase):
                 f"Failed to insert any of the {len(records)} extracted memories into the vector store"
             )
 
-        # Batch history
         history_records = [
             {
                 "memory_id": r[0],
@@ -1113,7 +1344,6 @@ class Memory(MemoryBase):
         try:
             self.db.batch_add_history(history_records)
         except Exception:
-            # Fallback: add one by one
             for hr in history_records:
                 try:
                     self.db.add_history(hr["memory_id"], None, hr["new_memory"], "ADD", created_at=hr.get("created_at"))
@@ -1125,8 +1355,7 @@ class Memory(MemoryBase):
             all_texts = [r[1] for r in persisted_records]
             all_entities = extract_entities_batch(all_texts)
 
-            # 7a: Global dedup — collect unique entities across all memories
-            global_entities = {}  # normalized_key -> (entity_type, entity_text, set of memory_ids)
+            global_entities = {}
             for idx, (memory_id, text, embedding, payload) in enumerate(persisted_records):
                 entities = all_entities[idx] if idx < len(all_entities) else []
                 for entity_type, entity_text in entities:
@@ -1140,18 +1369,15 @@ class Memory(MemoryBase):
                 ordered_keys = list(global_entities.keys())
                 entity_texts = [global_entities[k][1] for k in ordered_keys]
 
-                # 7b: Single batch embed for all unique entities
                 try:
                     entity_embeddings = self.embedding_model.embed_batch(entity_texts, "add")
                 except Exception:
-                    # Fallback: embed individually, use None for failures
                     entity_embeddings = []
                     for t in entity_texts:
                         try:
                             entity_embeddings.append(self.embedding_model.embed(t, "add"))
                         except Exception:
                             entity_embeddings.append(None)
-
 
                 if len(entity_embeddings) != len(ordered_keys):
                     logger.warning(
@@ -1163,14 +1389,12 @@ class Memory(MemoryBase):
                     entity_embeddings = list(entity_embeddings[: len(ordered_keys)])
                     entity_embeddings += [None] * (len(ordered_keys) - len(entity_embeddings))
 
-                # Filter out entities with failed embeddings
                 valid = [(i, k) for i, k in enumerate(ordered_keys) if entity_embeddings[i] is not None]
                 if valid:
                     valid_indices, valid_keys = zip(*valid)
                     valid_vectors = [entity_embeddings[i] for i in valid_indices]
                     exact_matches = self._existing_entities_by_text(search_filters)
 
-                    # 7c: Batch search for existing entities
                     valid_texts = [global_entities[k][1] for k in valid_keys]
                     existing_matches = self.entity_store.search_batch(
                         queries=valid_texts,
@@ -1179,7 +1403,6 @@ class Memory(MemoryBase):
                         filters=search_filters,
                     )
 
-                    # 7d: Separate into inserts vs updates
                     to_insert_vectors, to_insert_ids, to_insert_payloads = [], [], []
                     for j, key in enumerate(valid_keys):
                         entity_type, entity_text, memory_ids = global_entities[key]
@@ -1189,7 +1412,6 @@ class Memory(MemoryBase):
                         semantic_match = matches[0] if matches and matches[0].score >= 0.95 else None
                         match = exact_match or semantic_match
                         if match:
-                            # Update existing entity
                             payload = match.payload or {}
                             linked = set(payload.get("linked_memory_ids", []))
                             linked |= memory_ids
@@ -1203,7 +1425,6 @@ class Memory(MemoryBase):
                             except Exception as e:
                                 logger.debug(f"Entity update failed for '{entity_text}': {e}")
                         else:
-                            # New entity — collect for batch insert
                             to_insert_vectors.append(valid_vectors[j])
                             to_insert_ids.append(str(uuid.uuid4()))
                             to_insert_payloads.append({
@@ -1213,7 +1434,6 @@ class Memory(MemoryBase):
                                 **search_filters,
                             })
 
-                    # 7e: Single batch insert for all new entities
                     if to_insert_vectors:
                         try:
                             self.entity_store.insert(
@@ -1226,14 +1446,177 @@ class Memory(MemoryBase):
         except Exception as e:
             logger.warning(f"Batch entity linking failed: {e}")
 
-        # Phase 8: Save messages + return
+        return persisted_records
+
+    def _reconcile_and_persist_v3(
+        self,
+        *,
+        extracted_memories,
+        existing_results,
+        messages,
+        metadata,
+        filters,
+        search_filters,
+        session_scope,
+        update_memory_prompt: str,
+        extraction_policy: Optional[ExtractionPolicy],
+        expiration_explicit: bool,
+    ):
+        valid_extracted, classified_by_text, attributed_by_text, default_classified_meta = (
+            _precompute_extraction_metadata(extracted_memories, metadata, extraction_policy, expiration_explicit)
+        )
+        if not valid_extracted:
+            self.db.save_messages(messages, session_scope)
+            return []
+
+        mem_texts = [item["text"] for item in valid_extracted]
+        embed_map = self._embed_texts_map(mem_texts)
+
+        per_fact_results = []
+        for text in mem_texts:
+            if text not in embed_map:
+                continue
+            try:
+                per_fact_results.append(
+                    self.vector_store.search(
+                        query=text,
+                        vectors=embed_map[text],
+                        top_k=5,
+                        filters=search_filters,
+                    )
+                )
+            except Exception as e:
+                logger.debug(f"Per-fact reconciliation search failed for '{text[:40]}': {e}")
+
+        reconciliation_existing, uuid_map, existing_by_id, existing_text_by_id = _collect_reconciliation_candidates(
+            existing_results, per_fact_results
+        )
+
+        if not reconciliation_existing:
+            add_items = [
+                {
+                    "text": item["text"],
+                    "attributed_to": item.get("attributed_to"),
+                    "precomputed_metadata": classified_by_text.get(item["text"]),
+                }
+                for item in valid_extracted
+            ]
+            active_existing = [
+                mem for mem in (existing_results or []) if not _payload_is_expired(getattr(mem, "payload", None))
+            ]
+            existing_hashes = _collect_existing_hashes(active_existing, {}, set())
+            records = _build_v3_add_records(add_items, metadata, embed_map, existing_hashes)
+            if not records:
+                self.db.save_messages(messages, session_scope)
+                return []
+            persisted_records = self._persist_v3_records(records, search_filters, messages, session_scope)
+            self.db.save_messages(messages, session_scope)
+            returned_memories = [{"id": r[0], "memory": r[1], "event": "ADD"} for r in persisted_records]
+            keys, encoded_ids = process_telemetry_filters(filters)
+            capture_event(
+                "mem0.add",
+                self,
+                {"version": self.api_version, "keys": keys, "encoded_ids": encoded_ids, "sync_type": "sync"},
+            )
+            return returned_memories
+
+        update_prompt = get_update_memory_messages(reconciliation_existing, mem_texts, update_memory_prompt)
+        try:
+            update_response = self.llm.generate_response(
+                messages=[{"role": "user", "content": update_prompt}],
+                response_format={"type": "json_object"},
+            )
+        except Exception as e:
+            logger.error(f"LLM memory update reconciliation failed: {e}")
+            raise LLMError(f"LLM memory update reconciliation failed: {e}") from e
+
+        try:
+            actions = _parse_memory_actions(update_response)
+        except Exception as e:
+            logger.error(f"Error parsing memory update response: {e}")
+            self.db.save_messages(messages, session_scope)
+            return []
+
+        missing_texts = _collect_missing_action_texts(actions, embed_map)
+        if missing_texts:
+            embed_map.update(self._embed_texts_map(missing_texts))
+
+        processed_existing_ids: set[str] = set()
+        mutated_existing_ids: set[str] = set()
+        reconciled_results: list[Dict[str, Any]] = []
+        add_items: list[Dict[str, Any]] = []
+
+        for action in actions:
+            if not isinstance(action, dict):
+                continue
+            event = str(action.get("event", "")).upper()
+            raw_id = action.get("id")
+            action_id = str(raw_id) if raw_id is not None else None
+            raw_text = action.get("text")
+            action_text = raw_text.strip() if isinstance(raw_text, str) else ""
+
+            if event == "ADD":
+                if not action_text:
+                    continue
+                add_meta, attributed_to = _resolve_reconciled_action_metadata(
+                    action_text, metadata, classified_by_text, attributed_by_text, default_classified_meta
+                )
+                add_items.append(
+                    {"text": action_text, "attributed_to": attributed_to, "precomputed_metadata": add_meta}
+                )
+            elif event == "UPDATE":
+                real_id = uuid_map.get(action_id) if action_id is not None else None
+                if real_id is None:
+                    logger.warning("Skipping UPDATE for unknown memory id %s", action_id)
+                    continue
+                real_key = str(real_id)
+                if real_key in processed_existing_ids or not action_text:
+                    continue
+                processed_existing_ids.add(real_key)
+                mutated_existing_ids.add(real_key)
+                update_meta, attributed_to = _resolve_reconciled_action_metadata(
+                    action_text, metadata, classified_by_text, attributed_by_text, default_classified_meta
+                )
+                if attributed_to:
+                    update_meta["attributed_to"] = attributed_to
+                self._update_memory(real_id, action_text, embed_map, update_meta)
+                reconciled_results.append(
+                    {
+                        "id": real_id,
+                        "memory": action_text,
+                        "event": "UPDATE",
+                        "previous_memory": action.get("old_memory") or existing_text_by_id.get(real_key),
+                    }
+                )
+            elif event == "DELETE":
+                real_id = uuid_map.get(action_id) if action_id is not None else None
+                if real_id is None:
+                    logger.warning("Skipping DELETE for unknown memory id %s", action_id)
+                    continue
+                real_key = str(real_id)
+                if real_key in processed_existing_ids:
+                    continue
+                processed_existing_ids.add(real_key)
+                mutated_existing_ids.add(real_key)
+                self._delete_memory(real_id, existing_by_id.get(real_key))
+                reconciled_results.append(
+                    {
+                        "id": real_id,
+                        "memory": action_text or existing_text_by_id.get(real_key, ""),
+                        "event": "DELETE",
+                    }
+                )
+
+        add_results: list[Dict[str, Any]] = []
+        if add_items:
+            existing_hashes = _collect_existing_hashes(existing_results, existing_by_id, mutated_existing_ids)
+            records = _build_v3_add_records(add_items, metadata, embed_map, existing_hashes)
+            if records:
+                persisted_records = self._persist_v3_records(records, search_filters, messages, session_scope)
+                add_results = [{"id": r[0], "memory": r[1], "event": "ADD"} for r in persisted_records]
+
+        returned_memories = reconciled_results + add_results
         self.db.save_messages(messages, session_scope)
-
-        returned_memories = [
-            {"id": r[0], "memory": r[1], "event": "ADD"}
-            for r in persisted_records
-        ]
-
         keys, encoded_ids = process_telemetry_filters(filters)
         capture_event(
             "mem0.add",
@@ -2247,6 +2630,7 @@ class AsyncMemory(MemoryBase):
         self.collection_name = self.config.vector_store.config.collection_name
         self.api_version = self.config.version
         self.custom_instructions = self.config.custom_instructions
+        self.custom_update_memory_prompt = self.config.custom_update_memory_prompt
         self._entity_store = None
 
         # Initialize reranker if configured
@@ -2723,63 +3107,74 @@ class AsyncMemory(MemoryBase):
             await asyncio.to_thread(self.db.save_messages, messages, session_scope)
             return []
 
+        update_memory_prompt = _resolve_update_memory_prompt(self)
+        if update_memory_prompt is not None:
+            return await self._reconcile_and_persist_v3_async(
+                extracted_memories=extracted_memories,
+                existing_results=existing_results,
+                messages=messages,
+                metadata=metadata,
+                effective_filters=effective_filters,
+                search_filters=search_filters,
+                session_scope=session_scope,
+                update_memory_prompt=update_memory_prompt,
+                extraction_policy=extraction_policy,
+                expiration_explicit=expiration_explicit,
+            )
+
         # Phase 3: Batch embed all extracted memory texts
         mem_texts = [m.get("text", "") for m in extracted_memories if m.get("text")]
-        try:
-            mem_embeddings_list = await asyncio.to_thread(self.embedding_model.embed_batch, mem_texts, "add")
-            embed_map = dict(zip(mem_texts, mem_embeddings_list))
-        except Exception:
-            embed_map = {}
-            for text in mem_texts:
-                try:
-                    embed_map[text] = await asyncio.to_thread(self.embedding_model.embed, text, "add")
-                except Exception as e:
-                    logger.warning(f"Failed to embed memory text (async): {e}")
+        embed_map = await self._embed_texts_map_async(mem_texts)
 
         # Phase 4: Per-memory CPU processing + Phase 5: Hash dedup
-        existing_hashes = set()
-        for mem in existing_results:
-            h = mem.payload.get("hash") if hasattr(mem, "payload") and mem.payload else None
-            if h:
-                existing_hashes.add(h)
-
-        records = []
-        seen_hashes = set()
-        for mem in extracted_memories:
-            text = mem.get("text")
-            if not text or text not in embed_map:
-                continue
-
-            mem_hash = hashlib.md5(text.encode()).hexdigest()
-            if mem_hash in existing_hashes or mem_hash in seen_hashes:
-                logger.debug(f"Skipping duplicate memory (hash match, async): {text[:50]}")
-                continue
-            seen_hashes.add(mem_hash)
-
-            text_lemmatized = lemmatize_for_bm25(text)
-
-            memory_id = str(uuid.uuid4())
-            mem_metadata = deepcopy(metadata)
-            if extraction_policy is not None:
-                mem_metadata = extraction_policy.classified_metadata(
-                    mem_metadata, mem.get("category"), expiration_explicit=expiration_explicit,
-                    now=datetime.now(timezone.utc),
-                )
-            mem_metadata["data"] = text
-            mem_metadata["text_lemmatized"] = text_lemmatized
-            mem_metadata["hash"] = mem_hash
-            if "created_at" not in mem_metadata:
-                mem_metadata["created_at"] = datetime.now(timezone.utc).isoformat()
-            mem_metadata["updated_at"] = mem_metadata["created_at"]
-            if mem.get("attributed_to"):
-                mem_metadata["attributed_to"] = mem["attributed_to"]
-
-            records.append((memory_id, text, embed_map[text], mem_metadata))
+        existing_hashes = _collect_existing_hashes(existing_results, {}, set())
+        records = _build_v3_add_records(
+            extracted_memories,
+            metadata,
+            embed_map,
+            existing_hashes,
+            extraction_policy=extraction_policy,
+            expiration_explicit=expiration_explicit,
+        )
 
         if not records:
             await asyncio.to_thread(self.db.save_messages, messages, session_scope)
             return []
 
+        persisted_records = await self._persist_v3_records_async(records, search_filters, messages, session_scope)
+
+        # Phase 8: Save messages + return
+        await asyncio.to_thread(self.db.save_messages, messages, session_scope)
+
+        returned_memories = [
+            {"id": r[0], "memory": r[1], "event": "ADD"}
+            for r in persisted_records
+        ]
+
+        keys, encoded_ids = process_telemetry_filters(effective_filters)
+        capture_event(
+            "mem0.add",
+            self,
+            {"version": self.api_version, "keys": keys, "encoded_ids": encoded_ids, "sync_type": "async"},
+        )
+        return returned_memories
+
+    async def _embed_texts_map_async(self, texts: list[str]) -> Dict[str, Any]:
+        if not texts:
+            return {}
+        try:
+            embeddings_list = await asyncio.to_thread(self.embedding_model.embed_batch, texts, "add")
+            return dict(zip(texts, embeddings_list))
+        except Exception:
+            embed_map: Dict[str, Any] = {}
+            for text in texts:
+                try:
+                    embed_map[text] = await asyncio.to_thread(self.embedding_model.embed, text, "add")
+                except Exception as e:
+                    logger.warning(f"Failed to embed memory text (async): {e}")
+            return embed_map
+
+    async def _persist_v3_records_async(self, records, search_filters, messages, session_scope):
         # Phase 6: Batch persist
         all_vectors = [r[2] for r in records]
         all_ids = [r[0] for r in records]
@@ -2813,7 +3208,6 @@ class AsyncMemory(MemoryBase):
                 f"Failed to insert any of the {len(records)} extracted memories into the vector store"
             )
 
-        # Batch history
         history_records = [
             {
                 "memory_id": r[0],
@@ -2842,7 +3236,6 @@ class AsyncMemory(MemoryBase):
             all_texts = [r[1] for r in persisted_records]
             all_entities = await asyncio.to_thread(extract_entities_batch, all_texts)
 
-            # 7a: Global dedup
             global_entities = {}
             for idx, (memory_id, text, embedding, payload) in enumerate(persisted_records):
                 entities = all_entities[idx] if idx < len(all_entities) else []
@@ -2857,7 +3250,6 @@ class AsyncMemory(MemoryBase):
                 ordered_keys = list(global_entities.keys())
                 entity_texts = [global_entities[k][1] for k in ordered_keys]
 
-                # 7b: Batch embed entities
                 try:
                     entity_embeddings = await asyncio.to_thread(self.embedding_model.embed_batch, entity_texts, "add")
                 except Exception:
@@ -2884,7 +3276,6 @@ class AsyncMemory(MemoryBase):
                     valid_vectors = [entity_embeddings[i] for i in valid_indices]
                     exact_matches = await asyncio.to_thread(self._existing_entities_by_text, search_filters)
 
-                    # 7c: Batch search for existing entities
                     valid_texts = [global_entities[k][1] for k in valid_keys]
                     existing_matches = await asyncio.to_thread(
                         self.entity_store.search_batch,
@@ -2894,7 +3285,6 @@ class AsyncMemory(MemoryBase):
                         filters=search_filters,
                     )
 
-                    # 7d: Separate into inserts vs updates
                     to_insert_vectors, to_insert_ids, to_insert_payloads = [], [], []
                     for j, key in enumerate(valid_keys):
                         entity_type, entity_text, memory_ids = global_entities[key]
@@ -2927,7 +3317,6 @@ class AsyncMemory(MemoryBase):
                                 **search_filters,
                             })
 
-                    # 7e: Batch insert new entities
                     if to_insert_vectors:
                         try:
                             await asyncio.to_thread(
@@ -2941,14 +3330,179 @@ class AsyncMemory(MemoryBase):
         except Exception as e:
             logger.warning(f"Batch entity linking failed (async): {e}")
 
-        # Phase 8: Save messages + return
+        return persisted_records
+
+    async def _reconcile_and_persist_v3_async(
+        self,
+        *,
+        extracted_memories,
+        existing_results,
+        messages,
+        metadata,
+        effective_filters,
+        search_filters,
+        session_scope,
+        update_memory_prompt: str,
+        extraction_policy: Optional[ExtractionPolicy],
+        expiration_explicit: bool,
+    ):
+        valid_extracted, classified_by_text, attributed_by_text, default_classified_meta = (
+            _precompute_extraction_metadata(extracted_memories, metadata, extraction_policy, expiration_explicit)
+        )
+        if not valid_extracted:
+            await asyncio.to_thread(self.db.save_messages, messages, session_scope)
+            return []
+
+        mem_texts = [item["text"] for item in valid_extracted]
+        embed_map = await self._embed_texts_map_async(mem_texts)
+
+        per_fact_results = []
+        for text in mem_texts:
+            if text not in embed_map:
+                continue
+            try:
+                per_fact_results.append(
+                    await asyncio.to_thread(
+                        self.vector_store.search,
+                        query=text,
+                        vectors=embed_map[text],
+                        top_k=5,
+                        filters=search_filters,
+                    )
+                )
+            except Exception as e:
+                logger.debug(f"Per-fact reconciliation search failed for '{text[:40]}' (async): {e}")
+
+        reconciliation_existing, uuid_map, existing_by_id, existing_text_by_id = _collect_reconciliation_candidates(
+            existing_results, per_fact_results
+        )
+
+        if not reconciliation_existing:
+            add_items = [
+                {
+                    "text": item["text"],
+                    "attributed_to": item.get("attributed_to"),
+                    "precomputed_metadata": classified_by_text.get(item["text"]),
+                }
+                for item in valid_extracted
+            ]
+            active_existing = [
+                mem for mem in (existing_results or []) if not _payload_is_expired(getattr(mem, "payload", None))
+            ]
+            existing_hashes = _collect_existing_hashes(active_existing, {}, set())
+            records = _build_v3_add_records(add_items, metadata, embed_map, existing_hashes)
+            if not records:
+                await asyncio.to_thread(self.db.save_messages, messages, session_scope)
+                return []
+            persisted_records = await self._persist_v3_records_async(records, search_filters, messages, session_scope)
+            await asyncio.to_thread(self.db.save_messages, messages, session_scope)
+            returned_memories = [{"id": r[0], "memory": r[1], "event": "ADD"} for r in persisted_records]
+            keys, encoded_ids = process_telemetry_filters(effective_filters)
+            capture_event(
+                "mem0.add",
+                self,
+                {"version": self.api_version, "keys": keys, "encoded_ids": encoded_ids, "sync_type": "async"},
+            )
+            return returned_memories
+
+        update_prompt = get_update_memory_messages(reconciliation_existing, mem_texts, update_memory_prompt)
+        try:
+            update_response = await asyncio.to_thread(
+                self.llm.generate_response,
+                messages=[{"role": "user", "content": update_prompt}],
+                response_format={"type": "json_object"},
+            )
+        except Exception as e:
+            logger.error(f"LLM memory update reconciliation failed (async): {e}")
+            raise LLMError(f"LLM memory update reconciliation failed: {e}") from e
+
+        try:
+            actions = _parse_memory_actions(update_response)
+        except Exception as e:
+            logger.error(f"Error parsing memory update response (async): {e}")
+            await asyncio.to_thread(self.db.save_messages, messages, session_scope)
+            return []
+
+        missing_texts = _collect_missing_action_texts(actions, embed_map)
+        if missing_texts:
+            embed_map.update(await self._embed_texts_map_async(missing_texts))
+
+        processed_existing_ids: set[str] = set()
+        mutated_existing_ids: set[str] = set()
+        reconciled_results: list[Dict[str, Any]] = []
+        add_items: list[Dict[str, Any]] = []
+
+        for action in actions:
+            if not isinstance(action, dict):
+                continue
+            event = str(action.get("event", "")).upper()
+            raw_id = action.get("id")
+            action_id = str(raw_id) if raw_id is not None else None
+            raw_text = action.get("text")
+            action_text = raw_text.strip() if isinstance(raw_text, str) else ""
+
+            if event == "ADD":
+                if not action_text:
+                    continue
+                add_meta, attributed_to = _resolve_reconciled_action_metadata(
+                    action_text, metadata, classified_by_text, attributed_by_text, default_classified_meta
+                )
+                add_items.append(
+                    {"text": action_text, "attributed_to": attributed_to, "precomputed_metadata": add_meta}
+                )
+            elif event == "UPDATE":
+                real_id = uuid_map.get(action_id) if action_id is not None else None
+                if real_id is None:
+                    logger.warning("Skipping UPDATE for unknown memory id %s", action_id)
+                    continue
+                real_key = str(real_id)
+                if real_key in processed_existing_ids or not action_text:
+                    continue
+                processed_existing_ids.add(real_key)
+                mutated_existing_ids.add(real_key)
+                update_meta, attributed_to = _resolve_reconciled_action_metadata(
+                    action_text, metadata, classified_by_text, attributed_by_text, default_classified_meta
+                )
+                if attributed_to:
+                    update_meta["attributed_to"] = attributed_to
+                await self._update_memory(real_id, action_text, embed_map, update_meta)
+                reconciled_results.append(
+                    {
+                        "id": real_id,
+                        "memory": action_text,
+                        "event": "UPDATE",
+                        "previous_memory": action.get("old_memory") or existing_text_by_id.get(real_key),
+                    }
+                )
+            elif event == "DELETE":
+                real_id = uuid_map.get(action_id) if action_id is not None else None
+                if real_id is None:
+                    logger.warning("Skipping DELETE for unknown memory id %s", action_id)
+                    continue
+                real_key = str(real_id)
+                if real_key in processed_existing_ids:
+                    continue
+                processed_existing_ids.add(real_key)
+                mutated_existing_ids.add(real_key)
+                await self._delete_memory(real_id, existing_by_id.get(real_key))
+                reconciled_results.append(
+                    {
+                        "id": real_id,
+                        "memory": action_text or existing_text_by_id.get(real_key, ""),
+                        "event": "DELETE",
+                    }
+                )
+
+        add_results: list[Dict[str, Any]] = []
+        if add_items:
+            existing_hashes = _collect_existing_hashes(existing_results, existing_by_id, mutated_existing_ids)
+            records = _build_v3_add_records(add_items, metadata, embed_map, existing_hashes)
+            if records:
+                persisted_records = await self._persist_v3_records_async(records, search_filters, messages, session_scope)
+                add_results = [{"id": r[0], "memory": r[1], "event": "ADD"} for r in persisted_records]
+
+        returned_memories = reconciled_results + add_results
         await asyncio.to_thread(self.db.save_messages, messages, session_scope)
-
-        returned_memories = [
-            {"id": r[0], "memory": r[1], "event": "ADD"}
-            for r in persisted_records
-        ]
-
         keys, encoded_ids = process_telemetry_filters(effective_filters)
         capture_event(
             "mem0.add",

@@ -32,6 +32,8 @@ services:
       - agent-shared
     volumes:
       - ${MEM0_HISTORY_HOST_DIR:-/mnt/user/appdata/mem0/history}:/app/history
+      - ${MEM0_CUSTOM_INSTRUCTIONS_FILE_HOST:-/dev/null}:/run/config/custom_instructions.txt:ro
+      - ${MEM0_CUSTOM_UPDATE_MEMORY_PROMPT_FILE_HOST:-/dev/null}:/run/config/custom_update_memory_prompt.txt:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -59,6 +61,11 @@ services:
       POSTGRES_COLLECTION_NAME: ${POSTGRES_COLLECTION_NAME:-memories}
       MEM0_DEFAULT_LLM_MODEL: ${MEM0_DEFAULT_LLM_MODEL:-gpt-5.4-mini}
       MEM0_DEFAULT_EMBEDDER_MODEL: ${MEM0_DEFAULT_EMBEDDER_MODEL:-bge-m3}
+      MEM0_LLM_TEMPERATURE: ${MEM0_LLM_TEMPERATURE:-0.0}
+      MEM0_CUSTOM_INSTRUCTIONS: ${MEM0_CUSTOM_INSTRUCTIONS:-}
+      MEM0_CUSTOM_INSTRUCTIONS_FILE: ${MEM0_CUSTOM_INSTRUCTIONS_FILE:-/run/config/custom_instructions.txt}
+      MEM0_CUSTOM_UPDATE_MEMORY_PROMPT: ${MEM0_CUSTOM_UPDATE_MEMORY_PROMPT:-}
+      MEM0_CUSTOM_UPDATE_MEMORY_PROMPT_FILE: ${MEM0_CUSTOM_UPDATE_MEMORY_PROMPT_FILE:-/run/config/custom_update_memory_prompt.txt}
 
   mem0-dashboard:
     image: ${MEM0_DASHBOARD_IMAGE:-ghcr.io/steinx/mem0-dashboard-sidecar:v0.3.11}

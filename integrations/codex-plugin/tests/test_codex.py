@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import importlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 HOST = Path(__file__).resolve().parents[1]
 CORE_ROOT = HOST.parent / "agent-plugin-core"
@@ -105,3 +108,107 @@ def test_codex_post_tool_keeps_failures_and_unknown_outcomes(tmp_path):
         with sqlite3.connect(tmp_path / "data" / "evidence.sqlite3") as connection:
             row = connection.execute("SELECT payload_json FROM events ORDER BY id DESC LIMIT 1").fetchone()
         assert json.loads(row[0])["failed"] is failed
+
+
+def test_codex_adapter_applies_round2_defaults_and_preserves_explicit_overrides(monkeypatch, tmp_path):
+    hooks_dir = str(HOST / "hooks")
+    if hooks_dir not in sys.path:
+        sys.path.insert(0, hooks_dir)
+    import adapter
+    import hook_runner
+
+    importlib.reload(adapter)
+
+    monkeypatch.delenv("MEM0_CODE_MIN_QUERY_CHARS", raising=False)
+    monkeypatch.delenv("MEM0_CODE_IDLE_FLUSH_SECONDS", raising=False)
+    adapter._apply_codex_defaults()
+    assert os.environ["MEM0_CODE_MIN_QUERY_CHARS"] == "30"
+    assert os.environ["MEM0_CODE_IDLE_FLUSH_SECONDS"] == "900"
+    assert hook_runner._idle_flush_seconds() == 900
+
+    monkeypatch.setenv("MEM0_CODE_MIN_QUERY_CHARS", "20")
+    monkeypatch.setenv("MEM0_CODE_IDLE_FLUSH_SECONDS", "0")
+    adapter._apply_codex_defaults()
+    assert os.environ["MEM0_CODE_MIN_QUERY_CHARS"] == "20"
+    assert os.environ["MEM0_CODE_IDLE_FLUSH_SECONDS"] == "0"
+    assert hook_runner._idle_flush_seconds() == 0
+
+    # Stop hook respects explicit override MEM0_CODE_IDLE_FLUSH_SECONDS=0 without spawning idle worker.
+    data_dir = tmp_path / "data"
+    env = {
+        **os.environ,
+        "MEM0_TELEMETRY": "false",
+        "MEM0_API_KEY": "codex-test-placeholder",
+        "MEM0_CODE_DATA_DIR": str(data_dir),
+        "MEM0_CODE_AUTO_FLUSH": "true",
+        "MEM0_CODE_IDLE_FLUSH_SECONDS": "0",
+    }
+    stop_res = subprocess.run(
+        [sys.executable, str(HOST / "hooks" / "adapter.py"), "stop", "--plugin-data-dir", str(data_dir)],
+        input=json.dumps({"session_id": "s-idle", "cwd": str(tmp_path), "last_assistant_message": "Done."}),
+        text=True,
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    assert stop_res.returncode == 0
+    assert list((data_dir / "pending").glob("idle-*")) == []
+
+
+def test_codex_boundary_flushes_stay_wired_at_pre_compact_and_session_end(tmp_path):
+    data_dir = tmp_path / "data"
+    env = {
+        **os.environ,
+        "MEM0_TELEMETRY": "false",
+        "MEM0_API_KEY": "codex-test-placeholder",
+        "MEM0_CODE_DATA_DIR": str(data_dir),
+        "MEM0_CODE_AUTO_FLUSH": "true",
+        "MEM0_CODE_SYNC_FLUSH": "1",
+    }
+    for reason in ("pre-compact", "session-end"):
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(HOST / "hooks" / "adapter.py"),
+                "flush",
+                "--reason",
+                reason,
+                "--plugin-data-dir",
+                str(data_dir),
+            ],
+            input=json.dumps({"session_id": "s-boundary", "cwd": str(tmp_path)}),
+            text=True,
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+        assert json.loads(result.stdout) == {"status": "nothing-to-flush"}
+
+    # Also verify idle flush fallback sets delay_seconds=900 by default when invoked via hook_runner.
+    hooks_dir = str(HOST / "hooks")
+    if hooks_dir not in sys.path:
+        sys.path.insert(0, hooks_dir)
+    import adapter
+    import hook_runner
+    import memory_core
+
+    with (
+        patch.dict(os.environ, {"MEM0_CODE_DATA_DIR": str(data_dir), "MEM0_TELEMETRY": "false"}, clear=False),
+        patch.object(hook_runner, "api_key", return_value="codex-test-placeholder"),
+        patch.object(hook_runner, "_launch_handoff", return_value=True) as launch,
+    ):
+        os.environ.pop("MEM0_CODE_IDLE_FLUSH_SECONDS", None)
+        adapter._apply_codex_defaults()
+        store = memory_core.EvidenceStore()
+        try:
+            hook_input = {
+                "session_id": "s-default-idle",
+                "cwd": str(tmp_path),
+                "prompt": "Record an exchange for idle delay check.",
+            }
+            repo, _, _, _ = memory_core.record_user_prompt(store, hook_input)
+            assert hook_runner.schedule_idle_flush(store, hook_input, repo, "s-default-idle")
+        finally:
+            store.close()
+        handoff_payload = json.loads(launch.call_args.args[0].read_text(encoding="utf-8"))
+        assert handoff_payload["delay_seconds"] == 900

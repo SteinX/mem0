@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -55,7 +56,20 @@ def _post_tool(store, payload):
     record_tool(store, payload, failed=failed)
 
 
+DEFAULT_CODEX_MIN_QUERY_CHARS = 30
+DEFAULT_CODEX_IDLE_FLUSH_SECONDS = 900
+
+
+def _apply_codex_defaults() -> None:
+    """Apply Codex Round 2 defaults without overriding explicit environment settings."""
+    if not os.environ.get("MEM0_CODE_MIN_QUERY_CHARS", "").strip():
+        os.environ["MEM0_CODE_MIN_QUERY_CHARS"] = str(DEFAULT_CODEX_MIN_QUERY_CHARS)
+    if not os.environ.get("MEM0_CODE_IDLE_FLUSH_SECONDS", "").strip():
+        os.environ["MEM0_CODE_IDLE_FLUSH_SECONDS"] = str(DEFAULT_CODEX_IDLE_FLUSH_SECONDS)
+
+
 if __name__ == "__main__":
+    _apply_codex_defaults()
     if len(sys.argv) > 1 and sys.argv[1] == "post-tool":
         sys.argv[1] = "codex-post-tool"
     hook_runner.entry_point(

@@ -75,13 +75,25 @@ def recall_session(tmp_path):
         "MEM0_CODE_SEARCH_ONCE_PER_SESSION": "false",
     }
 
-    def invoke(action: str, prompt: str = "") -> subprocess.CompletedProcess[str]:
+    def invoke(
+        action: str,
+        prompt: str = "",
+        extra_env: dict[str, str] | None = None,
+        session_id: str = "native-test-session",
+    ) -> subprocess.CompletedProcess[str]:
+        run_env = dict(environment)
+        if extra_env is not None:
+            for key, value in extra_env.items():
+                if value is None:
+                    run_env.pop(key, None)
+                else:
+                    run_env[key] = value
         return subprocess.run(
             [sys.executable, str(ADAPTER), action, "--plugin-data-dir", str(tmp_path / "data")],
-            input=json.dumps({"session_id": "native-test-session", "cwd": str(tmp_path), "prompt": prompt}),
+            input=json.dumps({"session_id": session_id, "cwd": str(tmp_path), "prompt": prompt}),
             text=True,
             capture_output=True,
-            env=environment,
+            env=run_env,
             timeout=3,
             check=True,
         )
@@ -134,4 +146,31 @@ def test_native_hook_deadline_allows_a_later_retry(recall_session):
     assert timed_out.stdout == ""
     result = invoke("user-prompt", QUESTION)
     assert json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert len(requests) == 2
+
+
+def test_native_hook_defaults_min_query_chars_to_30_and_honors_override(recall_session):
+    invoke, requests, _, _ = recall_session
+    prompt_25_chars = "Check the database config"
+    assert len(prompt_25_chars) == 25
+
+    # Without MEM0_CODE_MIN_QUERY_CHARS set, Codex adapter defaults to 30 chars.
+    assert invoke("user-prompt", prompt_25_chars, extra_env={"MEM0_CODE_MIN_QUERY_CHARS": None}).stdout == ""
+    assert len(requests) == 0
+
+    # A 30+ char prompt crosses the default threshold and triggers recall.
+    prompt_30_chars = "Check the database config now!"
+    assert len(prompt_30_chars) == 30
+    result = invoke("user-prompt", prompt_30_chars, extra_env={"MEM0_CODE_MIN_QUERY_CHARS": None})
+    assert json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert len(requests) == 1
+
+    # Explicit MEM0_CODE_MIN_QUERY_CHARS override still applies (use a fresh session since recall runs once).
+    result_override = invoke(
+        "user-prompt",
+        prompt_25_chars,
+        extra_env={"MEM0_CODE_MIN_QUERY_CHARS": "20"},
+        session_id="native-test-override-session",
+    )
+    assert json.loads(result_override.stdout)["hookSpecificOutput"]["additionalContext"]
     assert len(requests) == 2
