@@ -142,11 +142,11 @@ Option A registers the hooks with the plugin. No separate hook installer or glob
 | Hook | Event | What it does |
 |------|-------|-------------|
 | **Session start** | `SessionStart` | Initializes the project session and recovers pending capture |
-| **User prompt** | `UserPromptSubmit` | Records each prompt; searches on the first prompt with at least 20 characters, with one later retry after failure |
+| **User prompt** | `UserPromptSubmit` | Records each prompt; searches on the first prompt with at least 30 characters (configurable via `MEM0_CODE_MIN_QUERY_CHARS`), with one later retry after failure |
 | **Post-tool** | `PostToolUse` | Records useful tool outcomes for the completed exchange |
 | **Subagent start** | `SubagentStart` | Reuses the parent turn's retrieved memory context in the child |
 | **Subagent stop** | `SubagentStop` | Records the child transcript path and completed result |
-| **Stop** | `Stop` | Captures completed work and starts a background flush when needed |
+| **Stop** | `Stop` | Captures completed work and starts a background idle flush after 900 seconds by default (configurable via `MEM0_CODE_IDLE_FLUSH_SECONDS`) |
 | **Pre-compact** | `PreCompact` | Flushes pending capture before context compaction |
 | **Session end** | `SessionEnd` | Flushes any remaining capture in the background |
 

@@ -3277,7 +3277,7 @@ def test_user_prompt_search_failure_still_records_evidence_and_emits_no_context(
             {
                 "session_id": "s1",
                 "cwd": str(PLUGIN_ROOT),
-                "prompt": "Fix the parser regression.",
+                "prompt": "Fix the parser regression in the build step.",
             }
         ),
         text=True,

@@ -40,7 +40,7 @@ Run `/plugins info mem0` to confirm that the plugin, MCP server, skills, and hoo
 ## What you get
 
 - **Automatic capture:** Kimi records completed exchanges locally and flushes durable project knowledge to Mem0 in the background.
-- **Automatic recall:** Relevant memories are added before Kimi answers the first prompt in a session, if that prompt has at least 20 characters.
+- **Automatic recall:** Relevant memories are added before Kimi answers the first prompt in a session, if that prompt has at least 30 characters (configurable via `MEM0_CODE_MIN_QUERY_CHARS`).
 - **Explicit search:** Kimi can call `search_memories` when it needs a more specific answer.
 - **Six memory skills:** Search, status, remember, forget, pause, and resume use the same memory behavior as the other Mem0 coding-agent plugins.
 - **Project scoping:** Memories stay attached to the repository, with separate personal and shared project lanes.
@@ -54,7 +54,7 @@ Kimi's native lifecycle events are translated into the shared Mem0 memory lifecy
 | Kimi event | What Mem0 does |
 | --- | --- |
 | `SessionStart` | Initializes the project session and recovers pending capture |
-| `UserPromptSubmit` | Records each prompt; searches on the first prompt when it has at least 20 characters |
+| `UserPromptSubmit` | Records each prompt; searches on the first prompt when it has at least 30 characters |
 | `PostToolUse` / `PostToolUseFailure` | Records useful tool results and failures |
 | `Stop` | Captures the completed exchange |
 | `PreCompact` / `SessionEnd` | Flushes pending capture in the background |

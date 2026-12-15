@@ -79,7 +79,7 @@ The plugin translates Antigravity events into the shared Mem0 capture lifecycle.
 |------|-------|-------------|
 | **Invocation** | `PreInvocation` | Initializes the first invocation and recovers pending capture |
 | **Post-tool** | `PostToolUse` | Records useful tool results and failures |
-| **Stop** | `Stop` | Reads completed transcript messages and starts a background flush |
+| **Stop** | `Stop` | Reads completed transcript messages and triggers boundary capture (shared idle flush defaults to 900 seconds via `MEM0_CODE_IDLE_FLUSH_SECONDS`; `MEM0_CODE_MIN_QUERY_CHARS` defaults to 30) |
 
 Recall is explicit through `search_memories` and the search skill. The current Antigravity adapter does not inject query-specific memory during `PreInvocation` because that event does not include the user's prompt.
 

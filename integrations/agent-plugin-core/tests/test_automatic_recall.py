@@ -215,3 +215,63 @@ def test_deadline_covers_a_slow_streaming_response(tmp_path, monkeypatch):
 
     assert request_started.is_set()
     assert elapsed < 1.5
+
+
+def test_shared_defaults_and_env_overrides_for_query_threshold_and_idle_flush(
+    tmp_path, monkeypatch
+):
+    assert hook_runner.DEFAULT_MIN_QUERY_CHARS == 30
+    assert hook_runner.DEFAULT_IDLE_FLUSH_SECONDS == 900
+
+    monkeypatch.setenv("MEM0_TELEMETRY", "false")
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("MEM0_API_KEY", "diagnostic-placeholder")
+    monkeypatch.setenv("MEM0_CODE_USER_ID", "recall-test-user")
+    monkeypatch.setenv("MEM0_PROJECT_ID", "recall-test-project")
+    monkeypatch.setenv("MEM0_CODE_SEARCH_ONCE_PER_SESSION", "false")
+    transport = Mock(return_value=({"results": [MEMORY]}, 100, 100))
+    monkeypatch.setattr(memory_core, "_request_json_with_network_retry", transport)
+    monkeypatch.setattr(memory_core, "_request_json_with_deadline", transport, raising=False)
+
+    monkeypatch.delenv("MEM0_CODE_MIN_QUERY_CHARS", raising=False)
+    monkeypatch.delenv("MEM0_CODE_IDLE_FLUSH_SECONDS", raising=False)
+    assert hook_runner._idle_flush_seconds() == 900
+
+    store = memory_core.EvidenceStore()
+    try:
+        short_25 = "Check the database config"
+        assert len(short_25) == 25
+        assert hook_runner.first_prompt_memory_output(
+            store, {"session_id": "s-default-25", "cwd": str(tmp_path), "prompt": short_25}
+        ) == {}
+        assert transport.call_count == 0
+
+        exact_30 = "Check the database config now!"
+        assert len(exact_30) == 30
+        output = hook_runner.first_prompt_memory_output(
+            store, {"session_id": "s-default-30", "cwd": str(tmp_path), "prompt": exact_30}
+        )
+        assert output["hookSpecificOutput"]["additionalContext"]
+        assert transport.call_count == 1
+
+        monkeypatch.setenv("MEM0_CODE_MIN_QUERY_CHARS", "20")
+        override_output = hook_runner.first_prompt_memory_output(
+            store, {"session_id": "s-override-20", "cwd": str(tmp_path), "prompt": short_25}
+        )
+        assert override_output["hookSpecificOutput"]["additionalContext"]
+        assert transport.call_count == 2
+
+        monkeypatch.setenv("MEM0_CODE_MIN_QUERY_CHARS", "invalid")
+        assert hook_runner.first_prompt_memory_output(
+            store, {"session_id": "s-invalid", "cwd": str(tmp_path), "prompt": short_25}
+        ) == {}
+        assert transport.call_count == 2
+    finally:
+        store.close()
+
+    monkeypatch.setenv("MEM0_CODE_IDLE_FLUSH_SECONDS", "0")
+    assert hook_runner._idle_flush_seconds() == 0
+    monkeypatch.setenv("MEM0_CODE_IDLE_FLUSH_SECONDS", "120")
+    assert hook_runner._idle_flush_seconds() == 120
+    monkeypatch.setenv("MEM0_CODE_IDLE_FLUSH_SECONDS", "")
+    assert hook_runner._idle_flush_seconds() == 900

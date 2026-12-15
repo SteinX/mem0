@@ -180,6 +180,14 @@ line-length = 120
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]
 
+[tool.ruff.lint.per-file-ignores]
+# Pre-existing compact formatting in reviewed-storage files (commit 7d305316).
+"server/reviewed_http.py" = ["E401", "E701", "E731", "F401"]
+"server/reviewed_tx.py" = ["E401", "E701"]
+"server/tests/reviewed/integration/listener.py" = ["E401", "E701", "E702"]
+"server/tests/reviewed/integration/read_gate.py" = ["E401", "E402", "E702", "F401"]
+"server/tests/reviewed/test_stock_inventory_pg17.py" = ["E731"]
+
 [tool.ruff.lint.isort]
 known-first-party = ["mem0", "mem0_cli"]
 

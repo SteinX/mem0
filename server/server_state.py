@@ -8,6 +8,7 @@ from mem0 import Memory
 
 _state_lock = threading.RLock()
 _current_config: Dict[str, Any] = {}
+_runtime_overrides: Dict[str, Any] = {}
 _memory_instance: Memory | None = None
 _session_factory: Callable | None = None
 
@@ -15,6 +16,13 @@ _session_factory: Callable | None = None
 def set_session_factory(factory: Callable) -> None:
     global _session_factory
     _session_factory = factory
+
+
+def set_runtime_overrides(overrides: Dict[str, Any] | None) -> None:
+    """Register explicit env/file runtime overrides layered on top of DB overrides."""
+    global _runtime_overrides
+    with _state_lock:
+        _runtime_overrides = deepcopy(overrides) if overrides else {}
 
 
 def _load_overrides() -> Dict[str, Any]:
@@ -80,6 +88,8 @@ def initialize_state(default_config: Dict[str, Any]) -> None:
         overrides = _load_overrides()
         if overrides:
             _current_config = _merge_config(_current_config, overrides)
+        if _runtime_overrides:
+            _current_config = _merge_config(_current_config, _runtime_overrides)
         _memory_instance = Memory.from_config(_current_config)
 
 

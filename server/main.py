@@ -39,12 +39,19 @@ from server_state import (
     get_current_config,
     get_memory_instance,
     initialize_state,
+    set_runtime_overrides,
     set_session_factory,
     update_config,
 )
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy import func, select
+from tuning import (
+    DEFAULT_CUSTOM_INSTRUCTIONS,  # noqa: F401
+    DEFAULT_CUSTOM_UPDATE_MEMORY_PROMPT,  # noqa: F401
+    DEFAULT_LLM_TEMPERATURE,  # noqa: F401
+    resolve_server_tuning,
+)
 
 from mem0.configs.extraction import ExtractionPolicy
 from mem0.exceptions import ValidationError as Mem0ValidationError
@@ -126,6 +133,7 @@ OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 HISTORY_DB_PATH = os.environ.get("HISTORY_DB_PATH", "/app/history/history.db")
 DEFAULT_LLM_MODEL = os.environ.get("MEM0_DEFAULT_LLM_MODEL", "gpt-5-mini")
 DEFAULT_EMBEDDER_MODEL = os.environ.get("MEM0_DEFAULT_EMBEDDER_MODEL", "text-embedding-3-small")
+SERVER_TUNING = resolve_server_tuning()
 
 DEFAULT_CONFIG = {
     "version": "v1.1",
@@ -142,14 +150,17 @@ DEFAULT_CONFIG = {
     },
     "llm": {
         "provider": "openai",
-        "config": {"api_key": OPENAI_API_KEY, "temperature": 0.2, "model": DEFAULT_LLM_MODEL},
+        "config": {"api_key": OPENAI_API_KEY, "temperature": SERVER_TUNING.temperature, "model": DEFAULT_LLM_MODEL},
     },
     "embedder": {"provider": "openai", "config": {"api_key": OPENAI_API_KEY, "model": DEFAULT_EMBEDDER_MODEL}},
     "history_db_path": HISTORY_DB_PATH,
+    "custom_instructions": SERVER_TUNING.custom_instructions,
+    "custom_update_memory_prompt": SERVER_TUNING.custom_update_memory_prompt,
 }
 
 
 set_session_factory(SessionLocal)
+set_runtime_overrides(SERVER_TUNING.explicit_overrides)
 initialize_state(DEFAULT_CONFIG)
 
 
@@ -180,7 +191,7 @@ app.include_router(auth_router.router)
 app.include_router(api_keys_router.router)
 app.include_router(entities_router.router)
 app.include_router(requests_router.router)
-from reviewed_http import configure as configure_reviewed
+from reviewed_http import configure as configure_reviewed  # noqa: E402
 configure_reviewed(app, get_memory_instance)
 
 
