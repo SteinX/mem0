@@ -582,3 +582,155 @@ async def test_converging_updates_deduplicate_without_leaving_stale_entry(memory
             "event": "DELETE",
         },
     ]
+
+
+@pytest.mark.asyncio
+async def test_update_collapsing_onto_temporary_active_memory_promotes_survivor_to_permanent(memory):
+    policy = ExtractionPolicy(
+        version=6,
+        categories=[
+            ExtractionCategory(name="temporary", description="Short-term notes", ttl_days=2),
+            ExtractionCategory(name="permanent", description="Confirmed config"),
+        ],
+    )
+    memory.custom_update_memory_prompt = "Promote surviving temporary entries to permanent."
+    doc_temp = Mock(
+        id="uuid-temp",
+        payload={
+            "data": "Port is 38888",
+            "user_id": "u1",
+            "categories": ["temporary"],
+            "expiration_date": "2099-12-31",
+            "created_at": "2026-12-15T01:00:00+00:00",
+        },
+    )
+    doc_old = Mock(
+        id="uuid-old",
+        payload={
+            "data": "Port is 8000",
+            "user_id": "u1",
+            "categories": ["temporary"],
+            "expiration_date": "2099-12-31",
+            "created_at": "2026-12-15T01:00:00+00:00",
+        },
+    )
+    memory.vector_store.search.return_value = [doc_temp, doc_old]
+    memory.vector_store.get.side_effect = lambda vector_id: doc_temp if vector_id == "uuid-temp" else doc_old
+    memory.llm.generate_response.side_effect = [
+        '{"memory": [{"text": "Port is 38888", "category": "permanent"}]}',
+        (
+            '{"memory": ['
+            '{"id": "0", "text": "Port is 38888", "event": "NONE"}, '
+            '{"id": "1", "text": "Port is 38888", "category": "permanent", "event": "UPDATE", "old_memory": "Port is 8000"}'
+            "]}"
+        ),
+    ]
+
+    call_order = []
+    memory.vector_store.update.side_effect = lambda **kwargs: call_order.append(("update", kwargs["vector_id"]))
+    memory.vector_store.delete.side_effect = lambda **kwargs: call_order.append(("delete", kwargs["vector_id"]))
+
+    result = await _resolve(memory.add("Port is 38888 permanently", user_id="u1", extraction_policy=policy))
+
+    assert call_order == [("update", "uuid-temp"), ("delete", "uuid-old")]
+    memory.vector_store.insert.assert_not_called()
+    update_payload = memory.vector_store.update.call_args.kwargs["payload"]
+    assert update_payload["categories"] == ["permanent"]
+    assert update_payload["expiration_date"] is None
+    assert [item["event"] for item in result["results"]] == ["UPDATE", "DELETE"]
+
+
+@pytest.mark.asyncio
+async def test_converging_updates_with_mixed_policy_metadata_preserve_permanent_classification(memory):
+    policy = ExtractionPolicy(
+        version=7,
+        categories=[
+            ExtractionCategory(name="temporary", description="Short-term notes", ttl_days=2),
+            ExtractionCategory(name="permanent", description="Confirmed config"),
+        ],
+    )
+    memory.custom_update_memory_prompt = "Merge converging updates preserving permanent policy."
+    doc_0 = Mock(
+        id="uuid-0",
+        payload={"data": "Port 8000", "user_id": "u1", "hash": "hash-0"},
+    )
+    doc_1 = Mock(
+        id="uuid-1",
+        payload={"data": "Port 8080", "user_id": "u1", "hash": "hash-1"},
+    )
+    memory.vector_store.search.return_value = [doc_0, doc_1]
+    memory.vector_store.get.side_effect = lambda vector_id: doc_0 if vector_id == "uuid-0" else doc_1
+    memory.llm.generate_response.side_effect = [
+        (
+            '{"memory": ['
+            '{"text": "Port is 38888", "category": "temporary"}, '
+            '{"text": "Port is 38888", "category": "permanent"}'
+            "]}"
+        ),
+        (
+            '{"memory": ['
+            '{"id": "0", "text": "Port is 38888", "category": "temporary", "event": "UPDATE", "old_memory": "Port 8000"}, '
+            '{"id": "1", "text": "Port is 38888", "category": "permanent", "event": "UPDATE", "old_memory": "Port 8080"}'
+            "]}"
+        ),
+    ]
+
+    result = await _resolve(memory.add("Port is 38888 permanently", user_id="u1", extraction_policy=policy))
+
+    memory.vector_store.update.assert_called_once()
+    assert memory.vector_store.update.call_args.kwargs["vector_id"] == "uuid-0"
+    update_payload = memory.vector_store.update.call_args.kwargs["payload"]
+    assert update_payload["categories"] == ["permanent"]
+    assert update_payload["expiration_date"] is None
+    memory.vector_store.delete.assert_called_once_with(vector_id="uuid-1")
+    memory.vector_store.insert.assert_not_called()
+    assert [item["event"] for item in result["results"]] == ["UPDATE", "DELETE"]
+
+
+@pytest.mark.asyncio
+async def test_update_and_add_with_mixed_policy_metadata_promote_surviving_update(memory):
+    policy = ExtractionPolicy(
+        version=8,
+        categories=[
+            ExtractionCategory(name="temporary", description="Short-term notes", ttl_days=2),
+            ExtractionCategory(name="permanent", description="Confirmed config"),
+        ],
+    )
+    memory.custom_update_memory_prompt = "Merge update and duplicate add metadata."
+    doc_0 = Mock(
+        id="uuid-0",
+        payload={"data": "Port 8000", "user_id": "u1", "hash": "hash-0"},
+    )
+    memory.vector_store.search.return_value = [doc_0]
+    memory.vector_store.get.return_value = doc_0
+    memory.llm.generate_response.side_effect = [
+        (
+            '{"memory": ['
+            '{"text": "Port is 38888", "category": "temporary"}, '
+            '{"text": "Port is 38888", "category": "permanent"}'
+            "]}"
+        ),
+        (
+            '{"memory": ['
+            '{"id": "0", "text": "Port is 38888", "category": "temporary", "event": "UPDATE", "old_memory": "Port 8000"}, '
+            '{"id": "1", "text": "Port is 38888", "category": "permanent", "event": "ADD"}'
+            "]}"
+        ),
+    ]
+
+    result = await _resolve(memory.add("Port is 38888 permanently", user_id="u1", extraction_policy=policy))
+
+    memory.vector_store.update.assert_called_once()
+    assert memory.vector_store.update.call_args.kwargs["vector_id"] == "uuid-0"
+    update_payload = memory.vector_store.update.call_args.kwargs["payload"]
+    assert update_payload["categories"] == ["permanent"]
+    assert update_payload["expiration_date"] is None
+    memory.vector_store.insert.assert_not_called()
+    assert result["results"] == [
+        {
+            "id": "uuid-0",
+            "memory": "Port is 38888",
+            "event": "UPDATE",
+            "previous_memory": "Port 8000",
+        }
+    ]

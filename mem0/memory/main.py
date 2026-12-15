@@ -144,6 +144,14 @@ DELETE_ALL_BATCH_SIZE = 1000
 # Tenant-scoping fields that caller-supplied metadata must never set, on either the
 # creation or the update path (issues #4490, #6277, #6655).
 _IDENTITY_KEYS = ENTITY_PARAMS | {"actor_id"}
+_NON_MERGED_PAYLOAD_KEYS = _IDENTITY_KEYS | {
+    "data",
+    "hash",
+    "text_lemmatized",
+    "created_at",
+    "updated_at",
+    "id",
+}
 
 
 def _strip_identity_keys(
@@ -773,15 +781,15 @@ def _collect_missing_action_texts(actions: list[Any], embed_map: Dict[str, Any])
     return missing
 
 
-def _collect_existing_hashes(
+def _collect_active_memories_by_hash(
     existing_results: Any,
     existing_by_id: Dict[str, Any],
     mutated_existing_ids: set[str],
     *,
-    fallback_to_data: bool = False,
-) -> set[str]:
-    """Collect content hashes from non-mutated active existing memories for ADD deduplication."""
-    hashes: set[str] = set()
+    fallback_to_data: bool = True,
+) -> Dict[str, Any]:
+    """Map active content hashes from non-mutated existing memories to their first surviving record."""
+    by_hash: Dict[str, Any] = {}
     for mem_key, mem in existing_by_id.items():
         if mem_key in mutated_existing_ids:
             continue
@@ -790,11 +798,11 @@ def _collect_existing_hashes(
             continue
         h = payload.get("hash")
         if h:
-            hashes.add(h)
+            by_hash.setdefault(h, mem)
         if fallback_to_data:
             data = payload.get("data")
             if isinstance(data, str) and data:
-                hashes.add(hashlib.md5(data.encode()).hexdigest())
+                by_hash.setdefault(hashlib.md5(data.encode()).hexdigest(), mem)
     for mem in existing_results or []:
         raw_id = getattr(mem, "id", None)
         if raw_id is not None and str(raw_id) in mutated_existing_ids:
@@ -804,12 +812,237 @@ def _collect_existing_hashes(
             continue
         h = payload.get("hash")
         if h:
-            hashes.add(h)
+            by_hash.setdefault(h, mem)
         if fallback_to_data:
             data = payload.get("data")
             if isinstance(data, str) and data:
-                hashes.add(hashlib.md5(data.encode()).hexdigest())
-    return hashes
+                by_hash.setdefault(hashlib.md5(data.encode()).hexdigest(), mem)
+    return by_hash
+
+
+def _collect_existing_hashes(
+    existing_results: Any,
+    existing_by_id: Dict[str, Any],
+    mutated_existing_ids: set[str],
+    *,
+    fallback_to_data: bool = False,
+) -> set[str]:
+    """Collect content hashes from non-mutated active existing memories for ADD deduplication."""
+    return set(
+        _collect_active_memories_by_hash(
+            existing_results,
+            existing_by_id,
+            mutated_existing_ids,
+            fallback_to_data=fallback_to_data,
+        ).keys()
+    )
+
+
+def _expiration_sort_key(value: str) -> tuple[int, str]:
+    """Return a comparable UTC key for ISO date or datetime expiration strings."""
+    try:
+        return (1, date.fromisoformat(value).isoformat())
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc)
+        return (1, parsed.isoformat())
+    except ValueError:
+        return (0, value)
+
+
+def _merge_category_lists(first: list[str], second: list[str]) -> list[str]:
+    """Merge category names while preserving order and removing duplicates."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for category in (*first, *second):
+        if category not in seen:
+            seen.add(category)
+            merged.append(category)
+    return merged
+
+
+def _merge_reconciled_metadata(
+    existing_meta: Dict[str, Any],
+    incoming_meta: Dict[str, Any],
+    *,
+    expiration_explicit: bool = False,
+) -> Dict[str, Any]:
+    """Merge policy metadata onto a surviving memory without downgrading permanent entries to expiring ones."""
+    merged: Dict[str, Any] = {
+        k: deepcopy(v) for k, v in existing_meta.items() if k not in _NON_MERGED_PAYLOAD_KEYS
+    }
+    skip_keys = _NON_MERGED_PAYLOAD_KEYS | {"categories", "expiration_date"}
+    for key, value in incoming_meta.items():
+        if key in skip_keys:
+            continue
+        if key == "extraction_policy_version":
+            existing_ver = merged.get("extraction_policy_version")
+            if isinstance(existing_ver, int) and isinstance(value, int):
+                merged["extraction_policy_version"] = max(existing_ver, value)
+            elif value is not None:
+                merged["extraction_policy_version"] = value
+        elif value is not None:
+            merged[key] = deepcopy(value)
+
+    existing_exp = existing_meta.get("expiration_date")
+    incoming_exp = incoming_meta.get("expiration_date")
+    existing_has_exp = isinstance(existing_exp, str) and bool(existing_exp)
+    incoming_has_exp = isinstance(incoming_exp, str) and bool(incoming_exp)
+    existing_had_exp_key = "expiration_date" in existing_meta
+    incoming_had_exp_key = "expiration_date" in incoming_meta
+    existing_cats = [c for c in (existing_meta.get("categories") or []) if isinstance(c, str)]
+    incoming_cats = [c for c in (incoming_meta.get("categories") or []) if isinstance(c, str)]
+
+    if existing_has_exp and not incoming_has_exp:
+        if incoming_had_exp_key:
+            merged["expiration_date"] = None
+            if incoming_cats:
+                merged["categories"] = list(incoming_cats)
+            elif existing_cats:
+                merged["categories"] = list(existing_cats)
+        else:
+            merged["expiration_date"] = existing_exp
+            combined_cats = _merge_category_lists(existing_cats, incoming_cats)
+            if combined_cats:
+                merged["categories"] = combined_cats
+    elif not existing_has_exp and incoming_has_exp:
+        if expiration_explicit:
+            merged["expiration_date"] = incoming_exp
+            selected_cats = list(incoming_cats) if incoming_cats else list(existing_cats)
+            if selected_cats:
+                merged["categories"] = selected_cats
+        else:
+            if existing_had_exp_key or incoming_had_exp_key:
+                merged["expiration_date"] = None
+            if existing_cats:
+                merged["categories"] = list(existing_cats)
+            else:
+                merged.pop("categories", None)
+    elif existing_has_exp and incoming_has_exp:
+        incoming_key = _expiration_sort_key(incoming_exp)
+        existing_key = _expiration_sort_key(existing_exp)
+        if incoming_key > existing_key:
+            merged["expiration_date"] = incoming_exp
+            if incoming_cats:
+                merged["categories"] = list(incoming_cats)
+        elif existing_key > incoming_key:
+            merged["expiration_date"] = existing_exp
+            if existing_cats:
+                merged["categories"] = list(existing_cats)
+        else:
+            merged["expiration_date"] = existing_exp
+            combined_cats = _merge_category_lists(existing_cats, incoming_cats)
+            if combined_cats:
+                merged["categories"] = combined_cats
+    else:
+        if existing_had_exp_key or incoming_had_exp_key:
+            merged["expiration_date"] = None
+        combined_cats = _merge_category_lists(existing_cats, incoming_cats)
+        if combined_cats:
+            merged["categories"] = combined_cats
+
+    return merged
+
+
+def _metadata_differs_from_payload(existing_payload: Dict[str, Any], merged_meta: Dict[str, Any]) -> bool:
+    """Return True if persisting merged_meta onto an active survivor changes any policy or custom field."""
+    for key, value in merged_meta.items():
+        if key in _NON_MERGED_PAYLOAD_KEYS:
+            continue
+        if key == "expiration_date":
+            if (existing_payload.get("expiration_date") or None) != (value or None):
+                return True
+        elif existing_payload.get(key) != value:
+            return True
+    return False
+
+
+def _collapse_reconciliation_plan(
+    planned_updates: list[tuple[Any, str, str, Dict[str, Any], Any]],
+    planned_adds: list[Dict[str, Any]],
+    active_memories_by_hash: Dict[str, Any],
+    existing_text_by_id: Dict[str, str],
+    *,
+    extraction_policy: Optional[ExtractionPolicy],
+    expiration_explicit: bool,
+):
+    """Collapse duplicate Stage-2 updates/adds onto a single survivor while preserving policy metadata."""
+    collapsed_updates_by_hash: Dict[str, list[Any]] = {}
+    redundant_update_deletes: list[tuple[Any, str, str]] = []
+    remaining_adds_by_hash: Dict[str, Dict[str, Any]] = {}
+
+    def _promote_active_survivor(content_hash: str, action_text: str, incoming_meta: Dict[str, Any]) -> None:
+        survivor_mem = active_memories_by_hash[content_hash]
+        survivor_payload = getattr(survivor_mem, "payload", None) or {}
+        merged_meta = _merge_reconciled_metadata(
+            survivor_payload, incoming_meta, expiration_explicit=expiration_explicit
+        )
+        survivor_id = getattr(survivor_mem, "id", None)
+        if survivor_id is not None and _metadata_differs_from_payload(survivor_payload, merged_meta):
+            collapsed_updates_by_hash[content_hash] = [
+                survivor_id,
+                str(survivor_id),
+                action_text,
+                merged_meta,
+                survivor_payload.get("data") or action_text,
+            ]
+
+    # Pass 1: Collapse converging UPDATEs and UPDATEs colliding with active unmutated memories.
+    for real_id, real_key, action_text, update_meta, previous_memory in planned_updates:
+        new_hash = hashlib.md5(action_text.encode()).hexdigest()
+        if new_hash in collapsed_updates_by_hash:
+            collapsed_updates_by_hash[new_hash][3] = _merge_reconciled_metadata(
+                collapsed_updates_by_hash[new_hash][3], update_meta, expiration_explicit=expiration_explicit
+            )
+            redundant_update_deletes.append((real_id, real_key, existing_text_by_id.get(real_key, "")))
+        elif new_hash in active_memories_by_hash:
+            _promote_active_survivor(new_hash, action_text, update_meta)
+            redundant_update_deletes.append((real_id, real_key, existing_text_by_id.get(real_key, "")))
+        else:
+            collapsed_updates_by_hash[new_hash] = [
+                real_id,
+                real_key,
+                action_text,
+                deepcopy(update_meta),
+                previous_memory,
+            ]
+
+    # Pass 2: Merge policy metadata from duplicate ADDs into surviving UPDATE, active, or ADD records.
+    for add_item in planned_adds:
+        add_text = add_item["text"]
+        add_hash = hashlib.md5(add_text.encode()).hexdigest()
+        incoming_add_meta = deepcopy(add_item.get("precomputed_metadata") or {})
+        if (extraction_policy is not None or expiration_explicit) and "expiration_date" not in incoming_add_meta:
+            incoming_add_meta["expiration_date"] = None
+        if add_item.get("attributed_to"):
+            incoming_add_meta["attributed_to"] = add_item["attributed_to"]
+
+        if add_hash in collapsed_updates_by_hash:
+            collapsed_updates_by_hash[add_hash][3] = _merge_reconciled_metadata(
+                collapsed_updates_by_hash[add_hash][3], incoming_add_meta, expiration_explicit=expiration_explicit
+            )
+        elif add_hash in active_memories_by_hash:
+            _promote_active_survivor(add_hash, add_text, incoming_add_meta)
+        elif add_hash in remaining_adds_by_hash:
+            existing_add = remaining_adds_by_hash[add_hash]
+            merged_add_meta = _merge_reconciled_metadata(
+                existing_add.get("precomputed_metadata") or {},
+                incoming_add_meta,
+                expiration_explicit=expiration_explicit,
+            )
+            if merged_add_meta.get("expiration_date") is None and not expiration_explicit:
+                merged_add_meta.pop("expiration_date", None)
+            existing_add["precomputed_metadata"] = merged_add_meta
+            if add_item.get("attributed_to") and not existing_add.get("attributed_to"):
+                existing_add["attributed_to"] = add_item["attributed_to"]
+        else:
+            remaining_adds_by_hash[add_hash] = deepcopy(add_item)
+
+    collapsed_updates = [tuple(entry) for entry in collapsed_updates_by_hash.values()]
+    return collapsed_updates, redundant_update_deletes, list(remaining_adds_by_hash.values())
 
 
 def _plan_reconciliation_actions(
@@ -1865,21 +2098,24 @@ class Memory(MemoryBase):
         )
 
         planned_mutated_ids = {item[1] for item in planned_updates} | {item[1] for item in planned_deletes}
-        active_hashes = _collect_existing_hashes(
-            existing_results, existing_by_id, planned_mutated_ids, fallback_to_data=True
+        active_memories_by_hash = _collect_active_memories_by_hash(
+            existing_results, existing_by_id, planned_mutated_ids
+        )
+        collapsed_updates, redundant_update_deletes, collapsed_adds = _collapse_reconciliation_plan(
+            planned_updates,
+            planned_adds,
+            active_memories_by_hash,
+            existing_text_by_id,
+            extraction_policy=extraction_policy,
+            expiration_explicit=expiration_explicit,
         )
 
-        # Phase A: Execute UPDATEs first and deduplicate updates converging on identical content.
+        # Phase A: Execute collapsed/promoted UPDATEs first so survivor metadata lands before redundant DELETEs.
         seen_update_hashes: set[str] = set()
         update_results: list[Dict[str, Any]] = []
-        redundant_update_deletes: list[tuple[Any, str, str]] = []
-        for real_id, real_key, action_text, update_meta, previous_memory in planned_updates:
-            new_hash = hashlib.md5(action_text.encode()).hexdigest()
-            if new_hash in active_hashes or new_hash in seen_update_hashes:
-                redundant_update_deletes.append((real_id, real_key, existing_text_by_id.get(real_key, "")))
-                continue
+        for real_id, real_key, action_text, update_meta, previous_memory in collapsed_updates:
             self._update_memory(real_id, action_text, embed_map, update_meta)
-            seen_update_hashes.add(new_hash)
+            seen_update_hashes.add(hashlib.md5(action_text.encode()).hexdigest())
             update_results.append(
                 {
                     "id": real_id,
@@ -1892,7 +2128,7 @@ class Memory(MemoryBase):
         # Phase B: Persist replacement ADDs BEFORE deleting obsolete entries so failed replacements never drop facts.
         add_results: list[Dict[str, Any]] = []
         records, add_persistence_incomplete = _prepare_reconciliation_add_records(
-            planned_adds, metadata, embed_map, active_hashes, seen_update_hashes
+            collapsed_adds, metadata, embed_map, set(active_memories_by_hash.keys()), seen_update_hashes
         )
         if records:
             persisted_records = self._persist_v3_records(records, search_filters, messages, session_scope)
@@ -3753,21 +3989,24 @@ class AsyncMemory(MemoryBase):
         )
 
         planned_mutated_ids = {item[1] for item in planned_updates} | {item[1] for item in planned_deletes}
-        active_hashes = _collect_existing_hashes(
-            existing_results, existing_by_id, planned_mutated_ids, fallback_to_data=True
+        active_memories_by_hash = _collect_active_memories_by_hash(
+            existing_results, existing_by_id, planned_mutated_ids
+        )
+        collapsed_updates, redundant_update_deletes, collapsed_adds = _collapse_reconciliation_plan(
+            planned_updates,
+            planned_adds,
+            active_memories_by_hash,
+            existing_text_by_id,
+            extraction_policy=extraction_policy,
+            expiration_explicit=expiration_explicit,
         )
 
-        # Phase A: Execute UPDATEs first and deduplicate updates converging on identical content.
+        # Phase A: Execute collapsed/promoted UPDATEs first so survivor metadata lands before redundant DELETEs.
         seen_update_hashes: set[str] = set()
         update_results: list[Dict[str, Any]] = []
-        redundant_update_deletes: list[tuple[Any, str, str]] = []
-        for real_id, real_key, action_text, update_meta, previous_memory in planned_updates:
-            new_hash = hashlib.md5(action_text.encode()).hexdigest()
-            if new_hash in active_hashes or new_hash in seen_update_hashes:
-                redundant_update_deletes.append((real_id, real_key, existing_text_by_id.get(real_key, "")))
-                continue
+        for real_id, real_key, action_text, update_meta, previous_memory in collapsed_updates:
             await self._update_memory(real_id, action_text, embed_map, update_meta)
-            seen_update_hashes.add(new_hash)
+            seen_update_hashes.add(hashlib.md5(action_text.encode()).hexdigest())
             update_results.append(
                 {
                     "id": real_id,
@@ -3780,7 +4019,7 @@ class AsyncMemory(MemoryBase):
         # Phase B: Persist replacement ADDs BEFORE deleting obsolete entries so failed replacements never drop facts.
         add_results: list[Dict[str, Any]] = []
         records, add_persistence_incomplete = _prepare_reconciliation_add_records(
-            planned_adds, metadata, embed_map, active_hashes, seen_update_hashes
+            collapsed_adds, metadata, embed_map, set(active_memories_by_hash.keys()), seen_update_hashes
         )
         if records:
             persisted_records = await self._persist_v3_records_async(records, search_filters, messages, session_scope)
