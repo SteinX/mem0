@@ -812,3 +812,49 @@ async def test_duplicate_adds_collapse_while_preserving_tenant_identity_and_poli
     assert reverse_payloads[0]["categories"] == ["permanent"]
     assert "expiration_date" not in reverse_payloads[0]
     assert [item["event"] for item in result_reverse["results"]] == ["ADD"]
+
+
+@pytest.mark.asyncio
+async def test_explicit_earlier_expiration_overrides_later_active_duplicate(memory):
+    memory.custom_update_memory_prompt = "Collapse duplicates while honoring explicit expiration."
+    doc_later = Mock(
+        id="uuid-later",
+        payload={
+            "data": "Port is 38888",
+            "user_id": "u1",
+            "expiration_date": "2099-12-31",
+            "created_at": "2026-12-15T01:00:00+00:00",
+        },
+    )
+    doc_old = Mock(
+        id="uuid-old",
+        payload={
+            "data": "Port is 8000",
+            "user_id": "u1",
+            "expiration_date": "2099-12-31",
+            "created_at": "2026-12-15T01:00:00+00:00",
+        },
+    )
+    memory.vector_store.search.return_value = [doc_later, doc_old]
+    memory.vector_store.get.side_effect = lambda vector_id: doc_later if vector_id == "uuid-later" else doc_old
+    memory.llm.generate_response.side_effect = [
+        '{"memory": [{"text": "Port is 38888"}]}',
+        (
+            '{"memory": ['
+            '{"id": "0", "text": "Port is 38888", "event": "NONE"}, '
+            '{"id": "1", "text": "Port is 38888", "event": "UPDATE", "old_memory": "Port is 8000"}'
+            "]}"
+        ),
+    ]
+
+    call_order = []
+    memory.vector_store.update.side_effect = lambda **kwargs: call_order.append(("update", kwargs["vector_id"]))
+    memory.vector_store.delete.side_effect = lambda **kwargs: call_order.append(("delete", kwargs["vector_id"]))
+
+    result = await _resolve(memory.add("Port is 38888 until 2027-01-01", user_id="u1", expiration_date="2027-01-01"))
+
+    assert call_order == [("update", "uuid-later"), ("delete", "uuid-old")]
+    memory.vector_store.insert.assert_not_called()
+    update_payload = memory.vector_store.update.call_args.kwargs["payload"]
+    assert update_payload["expiration_date"] == "2027-01-01"
+    assert [item["event"] for item in result["results"]] == ["UPDATE", "DELETE"]

@@ -896,7 +896,22 @@ def _merge_reconciled_metadata(
     existing_cats = [c for c in (existing_meta.get("categories") or []) if isinstance(c, str)]
     incoming_cats = [c for c in (incoming_meta.get("categories") or []) if isinstance(c, str)]
 
-    if existing_has_exp and not incoming_has_exp:
+    if expiration_explicit and incoming_had_exp_key:
+        if incoming_has_exp:
+            merged["expiration_date"] = incoming_exp
+            if existing_has_exp and _expiration_sort_key(existing_exp) == _expiration_sort_key(incoming_exp):
+                selected_cats = _merge_category_lists(existing_cats, incoming_cats)
+            else:
+                selected_cats = list(incoming_cats) if incoming_cats else list(existing_cats)
+        else:
+            merged["expiration_date"] = None
+            if existing_has_exp:
+                selected_cats = list(incoming_cats) if incoming_cats else list(existing_cats)
+            else:
+                selected_cats = _merge_category_lists(existing_cats, incoming_cats)
+        if selected_cats:
+            merged["categories"] = selected_cats
+    elif existing_has_exp and not incoming_has_exp:
         if incoming_had_exp_key:
             merged["expiration_date"] = None
             if incoming_cats:
@@ -909,18 +924,12 @@ def _merge_reconciled_metadata(
             if combined_cats:
                 merged["categories"] = combined_cats
     elif not existing_has_exp and incoming_has_exp:
-        if expiration_explicit:
-            merged["expiration_date"] = incoming_exp
-            selected_cats = list(incoming_cats) if incoming_cats else list(existing_cats)
-            if selected_cats:
-                merged["categories"] = selected_cats
+        if existing_had_exp_key or incoming_had_exp_key:
+            merged["expiration_date"] = None
+        if existing_cats:
+            merged["categories"] = list(existing_cats)
         else:
-            if existing_had_exp_key or incoming_had_exp_key:
-                merged["expiration_date"] = None
-            if existing_cats:
-                merged["categories"] = list(existing_cats)
-            else:
-                merged.pop("categories", None)
+            merged.pop("categories", None)
     elif existing_has_exp and incoming_has_exp:
         incoming_key = _expiration_sort_key(incoming_exp)
         existing_key = _expiration_sort_key(existing_exp)
