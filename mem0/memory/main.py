@@ -1028,11 +1028,18 @@ def _collapse_reconciliation_plan(
             _promote_active_survivor(add_hash, add_text, incoming_add_meta)
         elif add_hash in remaining_adds_by_hash:
             existing_add = remaining_adds_by_hash[add_hash]
+            existing_add_meta = existing_add.get("precomputed_metadata") or {}
+            existing_add_norm = deepcopy(existing_add_meta)
+            if (extraction_policy is not None or expiration_explicit) and "expiration_date" not in existing_add_norm:
+                existing_add_norm["expiration_date"] = None
             merged_add_meta = _merge_reconciled_metadata(
-                existing_add.get("precomputed_metadata") or {},
+                existing_add_norm,
                 incoming_add_meta,
                 expiration_explicit=expiration_explicit,
             )
+            for identity_key in _IDENTITY_KEYS:
+                if identity_key in existing_add_meta:
+                    merged_add_meta[identity_key] = deepcopy(existing_add_meta[identity_key])
             if merged_add_meta.get("expiration_date") is None and not expiration_explicit:
                 merged_add_meta.pop("expiration_date", None)
             existing_add["precomputed_metadata"] = merged_add_meta

@@ -734,3 +734,81 @@ async def test_update_and_add_with_mixed_policy_metadata_promote_surviving_updat
             "previous_memory": "Port 8000",
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_adds_collapse_while_preserving_tenant_identity_and_policy_metadata(memory):
+    policy = ExtractionPolicy(
+        version=9,
+        categories=[
+            ExtractionCategory(name="temporary", description="Short-term notes", ttl_days=2),
+            ExtractionCategory(name="permanent", description="Confirmed config"),
+        ],
+    )
+    memory.custom_update_memory_prompt = "Merge duplicate adds while preserving tenant identity."
+    existing_doc = Mock(
+        id="uuid-existing",
+        payload={"data": "Existing unrelated fact", "user_id": "u1", "agent_id": "a1", "run_id": "r1"},
+    )
+    memory.vector_store.search.return_value = [existing_doc]
+
+    # Case 1: temporary ADD first, permanent ADD second -> promoted to permanent with tenant scope preserved.
+    memory.llm.generate_response.side_effect = [
+        (
+            '{"memory": ['
+            '{"text": "Port is 38888", "category": "temporary"}, '
+            '{"text": "Port is 38888", "category": "permanent"}'
+            "]}"
+        ),
+        (
+            '{"memory": ['
+            '{"id": "1", "text": "Port is 38888", "category": "temporary", "event": "ADD"}, '
+            '{"id": "2", "text": "Port is 38888", "category": "permanent", "event": "ADD"}'
+            "]}"
+        ),
+    ]
+
+    result = await _resolve(
+        memory.add("Port is 38888 permanently", user_id="u1", agent_id="a1", run_id="r1", extraction_policy=policy)
+    )
+
+    memory.vector_store.insert.assert_called_once()
+    payloads = memory.vector_store.insert.call_args.kwargs["payloads"]
+    assert len(payloads) == 1
+    assert payloads[0]["user_id"] == "u1"
+    assert payloads[0]["agent_id"] == "a1"
+    assert payloads[0]["run_id"] == "r1"
+    assert payloads[0]["categories"] == ["permanent"]
+    assert "expiration_date" not in payloads[0]
+    assert [item["event"] for item in result["results"]] == ["ADD"]
+
+    # Case 2: permanent ADD first, temporary ADD second -> keeps permanent + tenant scope without downgrading.
+    memory.vector_store.insert.reset_mock()
+    memory.llm.generate_response.side_effect = [
+        (
+            '{"memory": ['
+            '{"text": "Port is 38888", "category": "permanent"}, '
+            '{"text": "Port is 38888", "category": "temporary"}'
+            "]}"
+        ),
+        (
+            '{"memory": ['
+            '{"id": "1", "text": "Port is 38888", "category": "permanent", "event": "ADD"}, '
+            '{"id": "2", "text": "Port is 38888", "category": "temporary", "event": "ADD"}'
+            "]}"
+        ),
+    ]
+
+    result_reverse = await _resolve(
+        memory.add("Port is 38888 permanently", user_id="u1", agent_id="a1", run_id="r1", extraction_policy=policy)
+    )
+
+    memory.vector_store.insert.assert_called_once()
+    reverse_payloads = memory.vector_store.insert.call_args.kwargs["payloads"]
+    assert len(reverse_payloads) == 1
+    assert reverse_payloads[0]["user_id"] == "u1"
+    assert reverse_payloads[0]["agent_id"] == "a1"
+    assert reverse_payloads[0]["run_id"] == "r1"
+    assert reverse_payloads[0]["categories"] == ["permanent"]
+    assert "expiration_date" not in reverse_payloads[0]
+    assert [item["event"] for item in result_reverse["results"]] == ["ADD"]
